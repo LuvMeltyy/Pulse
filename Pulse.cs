@@ -559,7 +559,8 @@ class Pulse : Form
             StartPosition = FormStartPosition.Manual;
             ClientSize = new Size(282, 144);
             BackColor = background;
-            Opacity = 1;
+            // WinForms initializes the layered window only for opacity below 1.
+            Opacity = 0.98;
             ShowInTaskbar = false;
             TopMost = true;
             DoubleBuffered = true;
@@ -573,7 +574,7 @@ class Pulse : Form
             {
                 var options = base.CreateParams;
                 // Layered, mouse-transparent tool window that cannot take focus.
-                options.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000;
+                options.ExStyle |= 0x20 | 0x80 | 0x08000000;
                 return options;
             }
         }
