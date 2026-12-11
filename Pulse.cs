@@ -11,6 +11,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Net;
 using System.Reflection;
+using System.IO.Pipes;
+using System.Globalization;
 
 [assembly: AssemblyVersion("1.0.0.0")]
 
@@ -32,10 +34,382 @@ class Pulse : Form
         public ulong total, free, page, freePage, virtualSize, freeVirtual, extended;
     }
 
+    [DllImport("user32.dll")]
+    static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+
+    class FrameStats
+    {
+        public string app = "Focus a game";
+        public double fps = -1, frame = -1, low = -1;
+    }
+
+    class FrameReader
+    {
+        class Chain
+        {
+            public string name;
+            public readonly Queue<Tuple<long,double>> times = new Queue<Tuple<long,double>>();
+        }
+
+        readonly Dictionary<string,Chain> chains = new Dictionary<string,Chain>();
+        readonly Stopwatch timer = Stopwatch.StartNew();
+        int column = -1, target;
+
+        public void Select(int pid)
+        {
+            lock (chains)
+            {
+                if (target == pid) return;
+                target = pid;
+                chains.Clear();
+            }
+        }
+
+        public void Read(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            var cells = line.Split(',');
+            if (column < 0)
+            {
+                column = Array.FindIndex(cells,c=>c.Trim().Equals("MsBetweenPresents",StringComparison.OrdinalIgnoreCase));
+                return;
+            }
+            int pid;
+            double ms;
+            if (cells.Length <= column || cells.Length < 3 || !int.TryParse(cells[1],out pid) ||
+                !double.TryParse(cells[column],NumberStyles.Float,CultureInfo.InvariantCulture,out ms) ||
+                !(ms > 0 && ms < 60000)) return;
+            lock (chains)
+            {
+                if (pid != target) return;
+                Chain chain;
+                if (!chains.TryGetValue(cells[2],out chain))
+                {
+                    if (chains.Count >= 128) return;
+                    chain = new Chain { name = cells[0].Trim('"') };
+                    chains.Add(cells[2],chain);
+                }
+                chain.times.Enqueue(Tuple.Create(timer.ElapsedMilliseconds,ms));
+                while (chain.times.Count > 30000) chain.times.Dequeue();
+            }
+        }
+
+        public FrameStats Snapshot()
+        {
+            lock (chains)
+            {
+                long now = timer.ElapsedMilliseconds;
+                foreach (var chain in chains.Values)
+                    while (chain.times.Count > 0 && chain.times.Peek().Item1 < now-10000) chain.times.Dequeue();
+                foreach (var key in chains.Where(c=>c.Value.times.Count==0).Select(c=>c.Key).ToList()) chains.Remove(key);
+                var main = chains.Values.OrderByDescending(c=>c.times.Count(t=>t.Item1 >= now-1000)).FirstOrDefault();
+                if (main == null) return new FrameStats();
+                var recent = main.times.Where(t=>t.Item1 >= now-1000).ToArray();
+                if (recent.Length == 0) return new FrameStats();
+                double average = recent.Average(t=>t.Item2);
+                var result = new FrameStats { app=main.name, fps=1000/average, frame=average };
+                if (main.times.Count >= 100)
+                {
+                    int count = (main.times.Count+99)/100;
+                    result.low = 1000/main.times.Select(t=>t.Item2).OrderByDescending(t=>t).Take(count).Average();
+                }
+                return result;
+            }
+        }
+    }
+
+    // Only the capture process needs permission to start a Windows trace.
+    static void CaptureFrames(string token)
+    {
+        Guid session;
+        if (!Guid.TryParseExact(token,"N",out session)) return;
+        using (var pipe = new NamedPipeClientStream(".","PulseFrames"+token,PipeDirection.Out,
+            PipeOptions.None,System.Security.Principal.TokenImpersonationLevel.Anonymous))
+        {
+            pipe.Connect(5000);
+            using (var writer = new StreamWriter(pipe) { AutoFlush = true })
+            using (var binary = typeof(Pulse).Assembly.GetManifestResourceStream("PresentMon.exe"))
+            {
+                string folder = Path.Combine(dataFolder,"Capture");
+                Directory.CreateDirectory(folder);
+                string path = Path.Combine(folder,"PresentMon-2.6.1.exe");
+                if (!File.Exists(path))
+                {
+                    string temp = path+"."+token;
+                    using (var file = new FileStream(temp,FileMode.CreateNew,FileAccess.Write)) binary.CopyTo(file);
+                    try { File.Move(temp,path); }
+                    catch (IOException) { File.Delete(temp); if (!File.Exists(path)) throw; }
+                }
+                using (var file = File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+                using (var hash = System.Security.Cryptography.SHA256.Create())
+                {
+                    if (BitConverter.ToString(hash.ComputeHash(file)).Replace("-","") !=
+                        "809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A") throw new InvalidDataException();
+                    string args = "--session_name Pulse"+token;
+                    var info = new ProcessStartInfo(path,args+
+                        " --output_stdout --v1_metrics --no_console_stats --no_track_display --no_track_input --no_track_gpu")
+                    {
+                        UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=Environment.SystemDirectory,
+                        RedirectStandardOutput=true, RedirectStandardError=true
+                    };
+                    var reader = new FrameReader();
+                    using (var process = new Process { StartInfo=info })
+                    {
+                        process.OutputDataReceived += (sender,e)=>reader.Read(e.Data);
+                        process.Start();
+                        process.BeginOutputReadLine();
+                        var errors = process.StandardError.ReadToEndAsync();
+                        try
+                        {
+                            while (!process.WaitForExit(250))
+                            {
+                                int foreground;
+                                GetWindowThreadProcessId(GetForegroundWindow(),out foreground);
+                                if (foreground > 0 && foreground != pulsePid) reader.Select(foreground);
+                                var stats = reader.Snapshot();
+                                writer.WriteLine(string.Join("|",stats.app,stats.fps.ToString(CultureInfo.InvariantCulture),
+                                    stats.frame.ToString(CultureInfo.InvariantCulture),stats.low.ToString(CultureInfo.InvariantCulture)));
+                            }
+                            writer.WriteLine(errors.Result.IndexOf("access denied",StringComparison.OrdinalIgnoreCase)>=0 ?
+                                "denied" : "failed");
+                        }
+                        finally
+                        {
+                            if (!process.HasExited)
+                            {
+                                var stop = new ProcessStartInfo(path,args+" --terminate_existing_session")
+                                    {UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Environment.SystemDirectory};
+                                using (var closer = Process.Start(stop)) closer.WaitForExit(2500);
+                                if (!process.WaitForExit(2500)) process.Kill();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static int pulsePid;
+    NamedPipeServerStream connection;
+    FrameStats frames = new FrameStats { app="FPS capture off" };
+    bool startingFrames, captureRunning;
+
+    async void StartFrames()
+    {
+        if (startingFrames || captureRunning) return;
+        startingFrames = true;
+        frames = new FrameStats { app="Starting capture…" };
+        Invalidate();
+        string token = Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var pipe = new NamedPipeServerStream("PulseFrames"+token,PipeDirection.In,1,
+                PipeTransmissionMode.Byte,PipeOptions.Asynchronous))
+            {
+                connection = pipe;
+                var wait = System.Threading.Tasks.Task.Factory.FromAsync(pipe.BeginWaitForConnection,pipe.EndWaitForConnection,null);
+                var start = new ProcessStartInfo(Application.ExecutablePath,"--frames "+token+" "+Process.GetCurrentProcess().Id)
+                    { UseShellExecute=true,Verb="runas",WorkingDirectory=Environment.SystemDirectory };
+                using (var helper = Process.Start(start))
+                {
+                    if (await System.Threading.Tasks.Task.WhenAny(wait,System.Threading.Tasks.Task.Delay(10000)) != wait)
+                        throw new IOException();
+                    await wait;
+                    using (var input = new StreamReader(pipe))
+                    {
+                        while (!IsDisposed)
+                        {
+                            var line = await input.ReadLineAsync();
+                            if (line == null || line == "failed") throw new IOException();
+                            if (line == "denied") { frames = new FrameStats { app="Access denied" }; break; }
+                            var fields = line.Split('|');
+                            if (fields.Length != 4) continue;
+                            frames = new FrameStats { app=fields[0], fps=double.Parse(fields[1],CultureInfo.InvariantCulture),
+                                frame=double.Parse(fields[2],CultureInfo.InvariantCulture),low=double.Parse(fields[3],CultureInfo.InvariantCulture) };
+                            captureRunning = true;
+                            startingFrames = false;
+                        }
+                    }
+                }
+            }
+        }
+        catch (System.ComponentModel.Win32Exception) { frames = new FrameStats { app="FPS capture off" }; }
+        catch (Exception) { frames = new FrameStats { app=captureRunning ? "FPS capture off" : "Capture unavailable" }; }
+        finally
+        {
+            connection = null;
+            startingFrames = captureRunning = false;
+            if (!IsDisposed) Invalidate();
+        }
+    }
+
+    static readonly string[] fields = {"FPS","Frame time","1% low","Ping","Jitter","Packet loss",
+        "CPU","GPU","GPU temp","VRAM","RAM","RAM used","Download","Upload"};
+    readonly bool[] shown = {true,false,false,true,false,false,true,true,true,false,true,false,true,true};
+    string pingTarget = "1.1.1.1";
+    readonly Queue<int> replies = new Queue<int>();
+    bool editing, frameHistory;
+    bool[] previousRows;
+    readonly TextBox address = new TextBox { BackColor=raised, ForeColor=ink, BorderStyle=BorderStyle.FixedSingle,
+        Font=new Font("Consolas",10), MaxLength=45, Visible=false };
+    readonly string preferences = Path.Combine(dataFolder,"display.txt");
+
+    void LoadDisplay()
+    {
+        try
+        {
+            if (!File.Exists(preferences)) return;
+            var lines = File.ReadAllLines(preferences);
+            IPAddress ip;
+            if (lines.Length != 2 || !IPAddress.TryParse(lines[0],out ip) ||
+                lines[1].Length != shown.Length || !lines[1].Contains('1')) return;
+            pingTarget = ip.ToString();
+            for (int i=0;i<shown.Length;i++) shown[i] = lines[1][i]=='1';
+        }
+        catch (IOException) {}
+        catch (UnauthorizedAccessException) {}
+    }
+
+    void DisplaySettings()
+    {
+        if (!editing)
+        {
+            previousRows = (bool[])shown.Clone();
+            editing = true;
+            address.Text = pingTarget;
+            address.Visible = true;
+        }
+        else
+        {
+            IPAddress ip;
+            if (!IPAddress.TryParse(address.Text.Trim(),out ip) || ip.Equals(IPAddress.Any) ||
+                ip.Equals(IPAddress.IPv6Any) || ip.Equals(IPAddress.Broadcast))
+            {
+                notice = "Enter a valid IPv4 or IPv6 address.";
+                address.Focus();
+                return;
+            }
+            if (ip.ToString()!=pingTarget)
+            {
+                pingTarget=ip.ToString();
+                replies.Clear();
+            }
+            editing=false;
+            address.Visible=false;
+            try
+            {
+                Directory.CreateDirectory(dataFolder);
+                string temp = preferences+"."+Guid.NewGuid().ToString("N");
+                File.WriteAllLines(temp,new[]{pingTarget,string.Concat(shown.Select(b=>b?"1":"0"))});
+                if (File.Exists(preferences)) File.Replace(temp,preferences,null);
+                else File.Move(temp,preferences);
+            }
+            catch (Exception) { notice="Settings active for this session only."; }
+        }
+        Invalidate();
+    }
+
+    static int Probe(string target)
+    {
+        try
+        {
+            using (var probe = new Ping())
+            {
+                var response=probe.Send(IPAddress.Parse(target),850);
+                return response.Status==IPStatus.Success ? (int)response.RoundtripTime : -1;
+            }
+        }
+        catch (PingException) { return -2; }
+        catch (System.Net.Sockets.SocketException) { return -2; }
+    }
+
+    void RecordPing(Sample s,int reply)
+    {
+        if (reply == -2) { s.pingState="Unavailable"; return; }
+        replies.Enqueue(reply);
+        if (replies.Count>60) replies.Dequeue();
+        s.latency=reply;
+        s.pingState=reply < 0 ? "Timeout" : "";
+        s.loss=100.0*replies.Count(v=>v<0)/replies.Count;
+        var ok=replies.Where(v=>v>=0).ToArray();
+        if (ok.Length>1) s.jitter=ok.Skip(1).Select((v,i)=>Math.Abs(v-ok[i])).Average();
+    }
+
+    static string Value(Sample s,int index)
+    {
+        switch(index)
+        {
+            case 0: return s.frames.fps < 0 ? "—" : s.frames.fps.ToString("0");
+            case 1: return s.frames.frame < 0 ? "—" : s.frames.frame.ToString("0.0")+" ms";
+            case 2: return s.frames.low < 0 ? "—" : s.frames.low.ToString("0");
+            case 3: return s.latency < 0 ? s.pingState : s.latency+" ms";
+            case 4: return s.jitter < 0 ? "—" : s.jitter.ToString("0.0")+" ms";
+            case 5: return s.loss < 0 ? "—" : s.loss.ToString("0.#")+"%";
+            case 6: return Usage(s.cpu);
+            case 7: return Usage(s.gpu);
+            case 8: return s.temperature;
+            case 9: return s.vram;
+            case 10: return Usage(s.ram);
+            case 11: return s.total > 0 ? s.used.ToString("0.0")+" GiB" : "—";
+            case 12: return Rate(s.down);
+            default: return Rate(s.up);
+        }
+    }
+
+    void SettingsPanel()
+    {
+        Box(24,84,1032,454,8,panel,true);
+        Label("Overlay readings",48,115,300,ink,strong,17);
+        Label("Select the readings to show in the top-left corner.",48,143,710,secondary);
+        for (int i=0;i<fields.Length;i++)
+        {
+            int x = 48+(i%3)*330, y = 172+(i/3)*47;
+            targets[20+i] = new RectangleF(x,y,314,38);
+            Box(x,y,314,38,6,hover==20+i ? raised : background,true);
+            Box(x+12,y+11,16,16,4,shown[i] ? ink : raised,true);
+            if (shown[i])
+                using (var pen=new Pen(background,2))
+                    canvas.DrawLines(pen,new[]{new Point(x+16,y+19),new Point(x+19,y+22),new Point(x+25,y+15)});
+            Label(fields[i],x+40,y+19,148,ink);
+            Label(Value(history.Last(),i),x+174,y+19,128,secondary,mono,12,right);
+        }
+        Line(48,417,1032,edge);
+        Label("Ping target",48,447,230,ink,strong,14);
+        Label("IPv4 or IPv6 address · One probe per refresh",48,475,447,secondary);
+
+        Label(notice,48,512,800,ink);
+        Button(11,"Save settings",867,440,165,true);
+        Label("1% low uses the slowest 1% of frames over 10 seconds, after 100 frames.",28,570,980,secondary);
+        Label("Jitter and packet loss use the latest 60 probes. Some servers block ping.",28,597,980,secondary);
+    }
+
+    void GamingPanel(Sample s)
+    {
+        int y = height-184;
+        Box(24,y,649,108,8,panel,true);
+        Label("Frames",44,y+25,88,ink,strong,15);
+        Label(paused ? s.frames.app : frames.app,134,y+25,326,secondary,mono,12);
+        Button(12,captureRunning ? "Stop capture" : startingFrames ? "Starting…" : "Enable FPS",495,y+10,156);
+        Box(689,y,367,108,8,panel,true);
+        Label("Connection",707,y+25,118,ink,strong,15);
+        Label(pingTarget,827,y+25,210,secondary,mono,12,right);
+        for (int i=0;i<6;i++)
+        {
+            int x=i<3 ? 44+i*204 : 708+(i-3)*113;
+            Label(fields[i],x,y+54,106,secondary,sans,12);
+            Label(Value(s,i),x,y+81,110,ink,mono,16);
+        }
+    }
+
     class Sample
     {
         public double time, cpu = -1, gpu = -1, ram = -1, down, up;
         public double total, used;
+        public FrameStats frames = new FrameStats();
+        public double latency = -1, jitter = -1, loss = -1;
+        public string pingState = "—";
         public string graphics = "Waiting for NVIDIA", temperature = "—", vram = "—";
         public List<Disk> disks = new List<Disk>();
     }
@@ -153,9 +527,14 @@ class Pulse : Form
         busy = true;
         try
         {
+            string target = pingTarget;
+            var ping = System.Threading.Tasks.Task.Run(()=>Probe(target));
             var sample = await System.Threading.Tasks.Task.Run(() => Measure());
+            int reply = await ping;
             if (!paused && !IsDisposed)
             {
+                if (target == pingTarget) RecordPing(sample,reply);
+                sample.frames=frames;
                 history.RemoveAll(p => p.time < sample.time - 301);
                 if (breakChart)
                 {
@@ -203,7 +582,7 @@ class Pulse : Form
     static readonly Face mono = new Face("GeistMono-Regular.ttf");
     Graphics canvas;
     float scale, offsetX, offsetY;
-    int height = 648;
+    int height = 784;
     int hover = -1;
     float cursorX = -1;
     double span;
@@ -348,6 +727,7 @@ class Pulse : Form
         Label("System monitor",149,32,136,secondary);
         Box(285,30,5,5,2.5f,paused ? muted : ink);
         Label(paused ? "Paused" : "Live",298,32,68,secondary,mono,12);
+        Button(10,editing ? "Cancel" : "Overlay settings",432,16,150,editing);
         Button(4,"",592,16,112);
         Label("Overlay",605,32,62,ink);
         Box(668,25,24,14,7,overlay.Visible ? ink : Hex("3F3F46"));
@@ -397,8 +777,14 @@ class Pulse : Form
 
     void HistoryPanel(Sample latest)
     {
-        Box(24,252,649,height-314,8,panel,true);
-        Label("Performance",44,280,195,ink,strong,15);
+        Box(24,252,649,height-450,8,panel,true);
+        Label(frameHistory ? "Frame history" : "Performance",44,280,153,ink,strong,15);
+        Button(13,frameHistory ? "Show system" : "Show frames",209,264,126);
+        Func<Sample,double>[] series = frameHistory ?
+            new Func<Sample,double>[] { p=>p.frames.fps, p=>p.frames.low } : metrics;
+        string[] names = frameHistory ? new[]{"FPS","1% low"} : labels;
+        double max = frameHistory ? Math.Max(60,Math.Ceiling(history.Where(p=>p.time>=latest.time-span)
+            .Max(p=>Math.Max(p.frames.fps,p.frames.low))/20)*20) : 100;
         Box(504,266,151,29,6,background,true);
         for (int i=0;i<3;i++)
         {
@@ -408,17 +794,25 @@ class Pulse : Form
             if (selected || hover == i) Box(x,268,49,25,6,raised);
             Label(new[]{"30s","1m","5m"}[i],x,280,49,selected ? ink : secondary,mono,12,center);
         }
-        int bottom = height-105;
+        int bottom = height-241;
         int graphHeight = bottom-354;
         for (int i=0;i<=4;i++)
         {
             float y = (float)Math.Round(354+graphHeight*i/4f);
-            Label((100-i*25)+"%",35,y,43,muted,mono,11,right);
+            Label((max*(4-i)/4).ToString("0")+(frameHistory ? "" : "%"),35,y,43,muted,mono,11,right);
             Line(92,y,644,edge);
         }
-        for (int i=0;i<3;i++)
+        for (int i=0;i<series.Length;i++)
         {
-            int x = 44+i*116;
+            int x = 44+i*(frameHistory ? 150 : 116);
+            if (frameHistory)
+            {
+                using (var pen = SeriesPen(tones[i],i)) canvas.DrawLine(pen,x,318,x+20,318);
+                Label(names[i],x+27,318,60,ink,mono,12);
+                Label(Value(latest,i*2),x+88,318,48,secondary,mono,12);
+                Plot(92,354,552,graphHeight,series[i],max,tones[i],i);
+                continue;
+            }
             targets[7+i] = new RectangleF(x-5,303,108,30);
             if (hover == 7+i) Box(x-5,303,108,30,6,raised);
             using (var pen = SeriesPen(visibleMetrics[i] ? tones[i] : muted,i))
@@ -441,10 +835,10 @@ class Pulse : Form
         float left = px > 498 ? px-146 : px+10;
         Box(left,365,136,106,6,background,true);
         Label(Math.Round(latest.time-sample.time)+"s ago",left+12,383,110,muted,mono,12);
-        for (int i=0;i<3;i++)
+        for (int i=0;i<series.Length;i++)
         {
-            Label(labels[i],left+12,408+i*22,40,secondary,mono,12);
-            Label(Usage(metrics[i](sample)),left+55,408+i*22,69,ink,mono,12,right);
+            Label(names[i],left+12,408+i*22,56,secondary,mono,12);
+            Label(frameHistory ? Value(sample,i*2) : Usage(metrics[i](sample)),left+55,408+i*22,69,ink,mono,12,right);
         }
     }
     void DrawDashboard()
@@ -452,6 +846,8 @@ class Pulse : Form
         var s = history.Last();
         targets.Clear();
         Header();
+        if (editing) { SettingsPanel(); return; }
+        GamingPanel(s);
         var recent = history.Where(p => p.time >= s.time-seconds).ToArray();
         span = Math.Min(seconds,Math.Max(8,Math.Ceiling((s.time-history[0].time)/4)*4));
         Box(24,84,1032,152,8,panel,true);
@@ -472,7 +868,7 @@ class Pulse : Form
             Line(x,374,x+150,edge);
             Plot(x,351,150,23,metric,Math.Max(1000,recent.Max(metric)*1.1),secondary);
         }
-        Box(689,406,367,height-468,8,panel,true);
+        Box(689,406,367,height-604,8,panel,true);
         Label("Storage",707,431,130,ink,strong,15);
         Label("Used / Total",889,431,148,muted,sans,12,right);
         int y = 461;
@@ -504,11 +900,12 @@ class Pulse : Form
         canvas.Clear(background);
         canvas.SmoothingMode = SmoothingMode.AntiAlias;
         canvas.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-        height = 648 + (history.Count == 0 ? 0 : Math.Max(0,history.Last().disks.Count-3)*42);
+        height = 784 + (history.Count == 0 ? 0 : Math.Max(0,history.Last().disks.Count-3)*42);
         scale = Math.Min(ClientSize.Width/1080f,ClientSize.Height/(float)height);
         if (scale <= 0) return;
         offsetX = (ClientSize.Width-1080*scale)/2;
         offsetY = (ClientSize.Height-height*scale)/2;
+        if (editing) address.SetBounds((int)(offsetX+528*scale),(int)(offsetY+444*scale),(int)(322*scale),26);
         canvas.TranslateTransform(offsetX,offsetY);
         canvas.ScaleTransform(scale,scale);
         if (history.Count > 0) DrawDashboard();
@@ -527,7 +924,7 @@ class Pulse : Form
     {
         int next = ControlAt(point);
         float y = (point.Y-offsetY)/scale;
-        float nextX = y >= 354 && y <= height-105 ? (point.X-offsetX)/scale : -1;
+        float nextX = y >= 354 && y <= height-241 ? (point.X-offsetX)/scale : -1;
         if (nextX < 92 || nextX > 644) nextX = -1;
         if (next == hover && nextX == cursorX) return;
         hover = next;
@@ -557,13 +954,19 @@ class Pulse : Form
             dashboard = owner;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            ClientSize = new Size(282, 144);
+            ResizeRows();
             BackColor = background;
             // WinForms initializes the layered window only for opacity below 1.
             Opacity = 0.98;
             ShowInTaskbar = false;
             TopMost = true;
             DoubleBuffered = true;
+        }
+
+        public void ResizeRows()
+        {
+            ClientSize = new Size(268,42+dashboard.shown.Count(v=>v)*22);
+            Invalidate();
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -584,29 +987,20 @@ class Pulse : Form
             var g = e.Graphics;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var pen = new Pen(edge)) g.DrawRectangle(pen,0,0,281,143);
-            Wave(g,12,11,17,ink);
+            using (var pen = new Pen(edge)) g.DrawRectangle(pen,0,0,Width-1,Height-1);
+            Wave(g,12,10,17,ink);
             Write(g,"Pulse",36,19,66,14,ink,strong);
-            Write(g,dashboard.paused ? "Paused" : dashboard.ShortcutName,103,19,166,12,secondary,mono,right);
+            Write(g,dashboard.paused ? "Paused" : dashboard.ShortcutName,85,19,170,12,secondary,mono,right);
             var s = dashboard.history.LastOrDefault();
             if (s == null) return;
-            string[] details = { "",s.temperature,s.total > 0 ? s.used.ToString("0.0")+" GiB" : "" };
-            for (int i=0;i<3;i++)
+            int y = 44;
+            for (int i=0;i<fields.Length;i++)
             {
-                int y = 48+i*23;
-                double usage = metrics[i](s);
-                Write(g,labels[i],13,y,39,13,secondary,mono);
-                Write(g,Usage(usage),53,y,42,13,ink,mono,right);
-                using (var track = new Pen(edge,3))
-                using (var bar = new Pen(ink,3))
-                {
-                    g.DrawLine(track,111,y,189,y);
-                    if (usage > 0) g.DrawLine(bar,111,y,111+(float)usage*.78f,y);
-                }
-                Write(g,details[i],194,y,75,12,secondary,mono,right);
+                if (!dashboard.shown[i]) continue;
+                Write(g,fields[i],13,y,105,13,secondary,sans);
+                Write(g,Value(s,i),118,y,137,13,ink,mono,right);
+                y += 22;
             }
-            Write(g,"↓ "+Rate(s.down),13,123,128,12,ink,mono);
-            Write(g,"↑ "+Rate(s.up),141,123,128,12,ink,mono,right);
         }
     }
 
@@ -934,9 +1328,11 @@ class Pulse : Form
 
     public Pulse()
     {
+        LoadDisplay();
+        Controls.Add(address);
         overlay = new Overlay(this);
         Icon = PulseIcon();
-        FormClosed += (sender,e) => { timer.Stop(); updateTimer.Stop(); overlay.Dispose(); InstallOnExit(); };
+        FormClosed += (sender,e) => { timer.Stop(); updateTimer.Stop(); if (connection!=null) connection.Dispose(); overlay.Dispose(); InstallOnExit(); };
         Deactivate += (sender,e) => { recording = false; Invalidate(); };
         Text = "Pulse";
         DoubleBuffered = true;
@@ -945,7 +1341,7 @@ class Pulse : Form
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(880,550);
         var area = Screen.PrimaryScreen.WorkingArea;
-        ClientSize = new Size(Math.Min(1080,area.Width-40),Math.Min(648,area.Height-70));
+        ClientSize = new Size(Math.Min(1080,area.Width-40),Math.Min(784,area.Height-70));
         timer.Tick += (sender,e) => RefreshData();
         updateTimer.Tick += (sender,e) => CheckUpdates();
         Shown += (sender,e) => { RefreshData(); timer.Start(); CheckUpdates(); updateTimer.Start(); };
@@ -958,6 +1354,33 @@ class Pulse : Form
             notice = "";
             Invalidate();
             if (action == 5) return;
+            if (action == 10 && editing)
+            {
+                previousRows.CopyTo(shown,0);
+                editing = false;
+                address.Visible = false;
+                overlay.ResizeRows();
+                return;
+            }
+            if (action == 13) { frameHistory = !frameHistory; return; }
+            if (action == 10 || action == 11) { DisplaySettings(); return; }
+            if (action == 12)
+            {
+                if (captureRunning) connection.Dispose();
+                else StartFrames();
+                return;
+            }
+            if (action >= 20)
+            {
+                int row=action-20;
+                if (shown[row] && shown.Count(v=>v)==1) notice="Keep at least one reading selected.";
+                else
+                {
+                    shown[row]=!shown[row];
+                    overlay.ResizeRows();
+                }
+                return;
+            }
             if (action >= 7)
             {
                 int index = action-7;
@@ -987,6 +1410,12 @@ class Pulse : Form
     static void Main(string[] args)
     {
         int pid;
+        if (args.Length == 3 && args[0]=="--frames" && int.TryParse(args[2],out pulsePid))
+        {
+            try { CaptureFrames(args[1]); }
+            catch (Exception) { Environment.ExitCode=1; }
+            return;
+        }
         if (args.Length == 3 && (args[0] == "--install" || args[0] == "--restart") && int.TryParse(args[1], out pid))
         {
             Install(args[2], pid, args[0] == "--restart");
