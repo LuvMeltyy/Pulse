@@ -371,6 +371,16 @@ class Pulse : Form
         public int[] sizes = {268,13,22,98};
         public bool header = true;
         public int corner;
+        public bool horizontal;
+        public int stripWidth; // Zero follows the available desktop width.
+        public int StripLimit
+        {
+            get
+            {
+                int available=Screen.PrimaryScreen.WorkingArea.Width-20;
+                return stripWidth==0 ? available : Math.Min(available,stripWidth);
+            }
+        }
         public int Width { get { return Math.Max(sizes[0],sizes[1]*16+24); } }
         public int RowHeight { get { return Math.Max(sizes[2],sizes[1]+5); } }
         public int HeaderHeight { get { return header ? sizes[1]+13 : 0; } }
@@ -378,12 +388,12 @@ class Pulse : Form
         public LayoutOptions Copy()
         {
             return new LayoutOptions { order=(int[])order.Clone(), sizes=(int[])sizes.Clone(),
-                header=header,corner=corner };
+                header=header,corner=corner,horizontal=horizontal,stripWidth=stripWidth };
         }
 
         public string Serialize()
         {
-            return string.Join(",",order.Concat(sizes).Concat(new[]{header ? 1 : 0,corner}));
+            return string.Join(",",order.Concat(sizes).Concat(new[]{header ? 1 : 0,corner,horizontal ? 1 : 0,stripWidth}));
         }
 
         public static LayoutOptions Parse(string line)
@@ -391,7 +401,7 @@ class Pulse : Form
             var result = new LayoutOptions();
             string[] parts = line.Split(',');
             int n=fields.Length;
-            if (parts.Length != n+6) return result;
+            if (parts.Length != n+6 && parts.Length != n+8) return result;
             var numbers = new int[parts.Length];
             for (int i=0;i<parts.Length;i++)
                 if (!int.TryParse(parts[i],out numbers[i])) return result;
@@ -403,6 +413,11 @@ class Pulse : Form
             Array.Copy(numbers,n,result.sizes,0,4);
             result.header = numbers[n+4]!=0;
             result.corner = numbers[n+5];
+            if (parts.Length==n+8)
+            {
+                result.horizontal = numbers[n+6]==1;
+                if (numbers[n+7]>=320) result.stripWidth=numbers[n+7];
+            }
             return result;
         }
     }
@@ -418,7 +433,7 @@ class Pulse : Form
         if (from<to) Array.Copy(layout.order,from+1,layout.order,from,to-from);
         else Array.Copy(layout.order,to,layout.order,to+1,from-to);
         layout.order[to]=field;
-        overlay.Invalidate();
+        overlay.ResizeRows();
         Invalidate();
     }
 
@@ -435,6 +450,14 @@ class Pulse : Form
         {
             double ratio = ((point.X-offsetX)/scale-railStart)/railWidth;
             ratio = Math.Max(0,Math.Min(1,ratio));
+            if (slider==0 && layout.horizontal)
+            {
+                int available = Screen.PrimaryScreen.WorkingArea.Width-20;
+                layout.stripWidth = ratio>=0.995 ? 0 : 320+(int)Math.Round(ratio*(available-320));
+                overlay.ResizeRows();
+                Invalidate();
+                return;
+            }
             int value = minimum[slider]+(int)Math.Round(ratio*(maximum[slider]-minimum[slider]));
             if (value==layout.sizes[slider]) return;
             layout.sizes[slider] = value;
@@ -467,6 +490,8 @@ class Pulse : Form
     {
         Box(454,84,602,296,8,panel,true);
         Label("Live preview",474,110,183,ink,strong,15);
+        Button(66,"Vertical",637,94,96,!layout.horizontal);
+        Button(67,"Horizontal",741,94,106,layout.horizontal);
         Label(overlay.Width+" × "+overlay.Height+" px",820,110,216,secondary,mono,12,right);
         Box(470,135,570,229,6,raised);
         using (var bitmap = new Bitmap(overlay.Width,overlay.Height))
@@ -478,7 +503,7 @@ class Pulse : Form
             var matrix = new System.Drawing.Imaging.ColorMatrix();
             matrix.Matrix33 = layout.sizes[3]/100f;
             attributes.SetColorMatrix(matrix);
-            float fit = Math.Min(1f,211f/bitmap.Height);
+            float fit = Math.Min(1f,Math.Min(548f/bitmap.Width,211f/bitmap.Height));
             int w = (int)(bitmap.Width*fit), h = (int)(bitmap.Height*fit);
             var destination = new Rectangle(755-w/2,249-h/2,w,h);
             canvas.DrawImage(bitmap,destination,0,0,bitmap.Width,bitmap.Height,GraphicsUnit.Pixel,attributes);
@@ -517,13 +542,19 @@ class Pulse : Form
             int y=460+37*i;
             int value=i==0 ? layout.Width : i==2 ? layout.RowHeight : layout.sizes[i];
             float knob=railStart+railWidth*(value-minimum[i])/(float)(maximum[i]-minimum[i]);
+            bool strip=i==0 && layout.horizontal;
+            if (strip)
+            {
+                value=layout.StripLimit;
+                knob=railStart+railWidth*(value-320)/(float)Math.Max(1,Screen.PrimaryScreen.WorkingArea.Width-340);
+            }
             targets[60+i]=new RectangleF(railStart-9,y-14,railWidth+18,28);
-            Label(sliderLabels[i],474,y,120,secondary);
+            Label(strip ? "Max width" : sliderLabels[i],474,y,120,secondary);
             Box(railStart,y-2,railWidth,4,2,edge);
             Box(railStart,y-2,knob-railStart,4,2,secondary);
             int radius=hover==60+i || slider==i ? 7 : 5;
             Box(knob-radius,y-radius,2*radius,2*radius,radius,ink);
-            Label(value+(i==3 ? "%" : " px"),951,y,85,ink,mono,12,right);
+            Label(strip && layout.stripWidth==0 ? "Auto" : value+(i==3 ? "%" : " px"),951,y,85,ink,mono,12,right);
         }
         Label("Position",474,616,110,secondary);
         for (int i=0;i<4;i++) Button(70+i,corners[i],598+i*111,600,106,layout.corner==i);
@@ -1111,11 +1142,66 @@ class Pulse : Form
             DoubleBuffered = true;
         }
 
+        static readonly string[] stripLabels = {"FPS","Frame","1% low","Ping","Jitter","Loss",
+            "CPU","GPU","Temp","VRAM","RAM","Used","Down","Up"};
+        // Reserve stable value slots so updates never shuffle the other readings.
+        static readonly int[] valueCharacters = {4,9,4,7,8,5,4,4,6,16,4,9,12,12};
+        readonly Rectangle[] cells = new Rectangle[fields.Length];
+
+        Size ArrangeStrip(LayoutOptions options)
+        {
+            int font=options.sizes[1], row=options.RowHeight;
+            int x=options.header ? 44 : 0, y=4, widest=0;
+            foreach (int i in options.order)
+            {
+                if (!dashboard.shown[i]) continue;
+                int width=28+(int)Math.Ceiling((stripLabels[i].Length+valueCharacters[i])*font*.61);
+                if (widest>0 && x+width>options.StripLimit)
+                {
+                    x=0;
+                    y+=row;
+                }
+                width=Math.Min(width,options.StripLimit-x);
+                cells[i]=new Rectangle(x,y,width,row);
+                x+=width;
+                widest=Math.Max(widest,x);
+            }
+            return new Size(widest,y+row+4);
+        }
+
+        void DrawStrip(Graphics g, LayoutOptions options)
+        {
+            var sample=dashboard.history.LastOrDefault();
+            if (sample==null) return;
+            int size=options.sizes[1];
+            if (options.header)
+            {
+                int middle=4+options.RowHeight/2;
+                if (dashboard.paused) Write(g,"Ⅱ",12,middle,20,14,ink,strong,center);
+                else Wave(g,13,middle-9,18,ink);
+            }
+            using (var divider=new Pen(raised))
+            {
+                foreach (int i in options.order)
+                {
+                    if (!dashboard.shown[i]) continue;
+                    Rectangle cell=cells[i];
+                    int middle=cell.Y+cell.Height/2;
+                    if (cell.X>0) g.DrawLine(divider,cell.X,middle-size/2,cell.X,middle+size/2);
+                    int labelWidth=(int)Math.Ceiling(stripLabels[i].Length*size*.61)+2;
+                    Write(g,stripLabels[i],cell.X+10,middle,labelWidth,size,secondary,mono);
+                    string value=Value(sample,i);
+                    if (i==3 && value=="Unavailable") value="—";
+                    Write(g,value,cell.X+labelWidth+14,middle,cell.Width-labelWidth-20,size,ink,mono,center);
+                }
+            }
+        }
+
         public void ResizeRows()
         {
             var options=dashboard.layout;
             int rows=dashboard.shown.Count(v=>v);
-            ClientSize = new Size(options.Width,16+options.HeaderHeight+rows*options.RowHeight);
+            ClientSize = options.horizontal ? ArrangeStrip(options) : new Size(options.Width,16+options.HeaderHeight+rows*options.RowHeight);
             Opacity = options.sizes[3]/100.0;
             var screen=Screen.PrimaryScreen.WorkingArea;
             Location=new Point((options.corner & 1)==0 ? screen.Left+10 : screen.Right-Width-10,
@@ -1148,6 +1234,11 @@ class Pulse : Form
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var pen = new Pen(edge)) g.DrawRectangle(pen,0,0,Width-1,Height-1);
+            if (options.horizontal)
+            {
+                DrawStrip(g,options);
+                return;
+            }
             if (options.header)
             {
                 int middle=8+options.HeaderHeight/2;
@@ -1545,6 +1636,7 @@ class Pulse : Form
             {
                 if (action==64) layout.header=!layout.header;
                 else if (action==65) layout=new LayoutOptions();
+                else if (action==66 || action==67) layout.horizontal=action==67;
                 else if (action>=70 && action<74) layout.corner=action-70;
                 else return;
                 overlay.ResizeRows();
