@@ -263,8 +263,9 @@ class Pulse : Form
             if (!File.Exists(preferences)) return;
             var lines = File.ReadAllLines(preferences);
             IPAddress ip;
-            if (lines.Length != 2 || !IPAddress.TryParse(lines[0],out ip) ||
+            if (lines.Length < 2 || !IPAddress.TryParse(lines[0],out ip) ||
                 lines[1].Length != shown.Length || !lines[1].Contains('1')) return;
+            if (lines.Length >= 3) layout = LayoutOptions.Parse(lines[2]);
             pingTarget = ip.ToString();
             for (int i=0;i<shown.Length;i++) shown[i] = lines[1][i]=='1';
         }
@@ -276,6 +277,7 @@ class Pulse : Form
     {
         if (!editing)
         {
+            previousLayout = layout.Copy();
             previousRows = (bool[])shown.Clone();
             editing = true;
             address.Text = pingTarget;
@@ -302,7 +304,7 @@ class Pulse : Form
             {
                 Directory.CreateDirectory(dataFolder);
                 string temp = preferences+"."+Guid.NewGuid().ToString("N");
-                File.WriteAllLines(temp,new[]{pingTarget,string.Concat(shown.Select(b=>b?"1":"0"))});
+                File.WriteAllLines(temp,new[]{pingTarget,string.Concat(shown.Select(b=>b?"1":"0")),layout.Serialize()});
                 if (File.Exists(preferences)) File.Replace(temp,preferences,null);
                 else File.Move(temp,preferences);
             }
@@ -358,33 +360,178 @@ class Pulse : Form
         }
     }
 
-    void SettingsPanel()
-    {
-        Box(24,84,1032,454,8,panel,true);
-        Label("Overlay readings",48,115,300,ink,strong,17);
-        Label("Select the readings to show in the top-left corner.",48,143,710,secondary);
-        for (int i=0;i<fields.Length;i++)
-        {
-            int x = 48+(i%3)*330, y = 172+(i/3)*47;
-            targets[20+i] = new RectangleF(x,y,314,38);
-            Box(x,y,314,38,6,hover==20+i ? raised : background,true);
-            Box(x+12,y+11,16,16,4,shown[i] ? ink : raised,true);
-            if (shown[i])
-                using (var pen=new Pen(background,2))
-                    canvas.DrawLines(pen,new[]{new Point(x+16,y+19),new Point(x+19,y+22),new Point(x+25,y+15)});
-            Label(fields[i],x+40,y+19,148,ink);
-            Label(Value(history.Last(),i),x+174,y+19,128,secondary,mono,12,right);
-        }
-        Line(48,417,1032,edge);
-        Label("Ping target",48,447,230,ink,strong,14);
-        Label("IPv4 or IPv6 address · One probe per refresh",48,475,447,secondary);
+    static readonly string[] sliderLabels = {"Width","Text size","Row height","Opacity"};
+    static readonly int[] minimum = {200,11,16,25};
+    static readonly int[] maximum = {520,22,42,99};
+    static readonly string[] corners = {"Top left","Top right","Bottom left","Bottom right"};
 
-        Label(notice,48,512,800,ink);
-        Button(11,"Save settings",867,440,165,true);
-        Label("1% low uses the slowest 1% of frames over 10 seconds, after 100 frames.",28,570,980,secondary);
-        Label("Jitter and packet loss use the latest 60 probes. Some servers block ping.",28,597,980,secondary);
+    class LayoutOptions
+    {
+        public int[] order = Enumerable.Range(0,fields.Length).ToArray();
+        public int[] sizes = {268,13,22,98};
+        public bool header = true;
+        public int corner;
+        public int Width { get { return Math.Max(sizes[0],sizes[1]*16+24); } }
+        public int RowHeight { get { return Math.Max(sizes[2],sizes[1]+5); } }
+        public int HeaderHeight { get { return header ? sizes[1]+13 : 0; } }
+
+        public LayoutOptions Copy()
+        {
+            return new LayoutOptions { order=(int[])order.Clone(), sizes=(int[])sizes.Clone(),
+                header=header,corner=corner };
+        }
+
+        public string Serialize()
+        {
+            return string.Join(",",order.Concat(sizes).Concat(new[]{header ? 1 : 0,corner}));
+        }
+
+        public static LayoutOptions Parse(string line)
+        {
+            var result = new LayoutOptions();
+            string[] parts = line.Split(',');
+            int n=fields.Length;
+            if (parts.Length != n+6) return result;
+            var numbers = new int[parts.Length];
+            for (int i=0;i<parts.Length;i++)
+                if (!int.TryParse(parts[i],out numbers[i])) return result;
+            if (!numbers.Take(n).OrderBy(v=>v).SequenceEqual(result.order)) return result;
+            for (int i=0;i<4;i++)
+                if (numbers[n+i]<minimum[i] || numbers[n+i]>maximum[i]) return result;
+            if (numbers[n+5]<0 || numbers[n+5]>=corners.Length) return result;
+            Array.Copy(numbers,result.order,n);
+            Array.Copy(numbers,n,result.sizes,0,4);
+            result.header = numbers[n+4]!=0;
+            result.corner = numbers[n+5];
+            return result;
+        }
     }
 
+    LayoutOptions layout = new LayoutOptions(), previousLayout;
+    int dragRow = -1, slider = -1;
+    const int listTop = 157, rowStep = 38, railStart = 609, railWidth = 327;
+
+    void MoveRow(int from, int to)
+    {
+        if (from==to) return;
+        int field = layout.order[from];
+        if (from<to) Array.Copy(layout.order,from+1,layout.order,from,to-from);
+        else Array.Copy(layout.order,to,layout.order,to+1,from-to);
+        layout.order[to]=field;
+        overlay.Invalidate();
+        Invalidate();
+    }
+
+    void DragLayout(Point point)
+    {
+        if (dragRow>=0)
+        {
+            int target = (int)(((point.Y-offsetY)/scale-listTop)/rowStep);
+            target = Math.Max(0,Math.Min(fields.Length-1,target));
+            MoveRow(dragRow,target);
+            dragRow = target;
+        }
+        if (slider>=0)
+        {
+            double ratio = ((point.X-offsetX)/scale-railStart)/railWidth;
+            ratio = Math.Max(0,Math.Min(1,ratio));
+            int value = minimum[slider]+(int)Math.Round(ratio*(maximum[slider]-minimum[slider]));
+            if (value==layout.sizes[slider]) return;
+            layout.sizes[slider] = value;
+            overlay.ResizeRows();
+            Invalidate();
+        }
+    }
+
+    void BeginLayoutDrag(MouseEventArgs e)
+    {
+        if (!editing || e.Button!=MouseButtons.Left) return;
+        int action = ControlAt(e.Location);
+        if (action>=40 && action<40+fields.Length) dragRow=action-40;
+        else if (action>=60 && action<64) slider=action-60;
+        else return;
+        Capture=true;
+        DragLayout(e.Location);
+        Invalidate();
+    }
+
+    void EndLayoutDrag()
+    {
+        if (dragRow<0 && slider<0) return;
+        dragRow=slider=-1;
+        Capture=false;
+        Invalidate();
+    }
+
+    void Preview()
+    {
+        Box(454,84,602,296,8,panel,true);
+        Label("Live preview",474,110,183,ink,strong,15);
+        Label(overlay.Width+" × "+overlay.Height+" px",820,110,216,secondary,mono,12,right);
+        Box(470,135,570,229,6,raised);
+        using (var bitmap = new Bitmap(overlay.Width,overlay.Height))
+        using (var g = Graphics.FromImage(bitmap))
+        using (var attributes = new System.Drawing.Imaging.ImageAttributes())
+        {
+            g.Clear(background);
+            overlay.Render(g);
+            var matrix = new System.Drawing.Imaging.ColorMatrix();
+            matrix.Matrix33 = layout.sizes[3]/100f;
+            attributes.SetColorMatrix(matrix);
+            float fit = Math.Min(1f,211f/bitmap.Height);
+            int w = (int)(bitmap.Width*fit), h = (int)(bitmap.Height*fit);
+            var destination = new Rectangle(755-w/2,249-h/2,w,h);
+            canvas.DrawImage(bitmap,destination,0,0,bitmap.Width,bitmap.Height,GraphicsUnit.Pixel,attributes);
+        }
+    }
+
+    void SettingsPanel()
+    {
+        Box(24,84,414,626,8,panel,true);
+        Label("Overlay readings",44,111,250,ink,strong,16);
+        Label(shown.Count(v=>v)+" / "+fields.Length,313,111,104,secondary,mono,12,right);
+        Label("Drag the handles to reorder. Click a row to toggle.",44,136,380,secondary,sans,12);
+        for (int i=0;i<fields.Length;i++)
+        {
+            int id=layout.order[i], y=listTop+i*rowStep;
+            targets[40+i]=new RectangleF(36,y,36,35);
+            targets[20+id]=new RectangleF(72,y,352,35);
+            bool active = dragRow==i || hover==40+i || hover==20+id;
+            if (active) Box(36,y,388,35,6,dragRow==i ? edge : raised);
+            for (int j=0;j<6;j++)
+                Box(49+j%2*5,y+11+j/2*5,2.5f,2.5f,1,active ? ink : muted);
+            Box(76,y+10,15,15,4,shown[id] ? ink : raised,true);
+            if (shown[id])
+                using (var pen=new Pen(background,2))
+                    canvas.DrawLines(pen,new[]{new Point(79,y+17),new Point(83,y+21),new Point(89,y+14)});
+            Label(fields[id],104,y+17,152,shown[id] ? ink : secondary);
+            Label(Value(history.Last(),id),255,y+17,158,shown[id] ? secondary : muted,mono,12,right);
+        }
+        Preview();
+        Box(454,394,602,316,8,panel,true);
+        Label("Appearance",474,420,148,ink,strong,15);
+        Button(64,layout.header ? "Hide header" : "Show header",787,405,126);
+        Button(65,"Reset layout",921,405,116);
+        for (int i=0;i<4;i++)
+        {
+            int y=460+37*i;
+            int value=i==0 ? layout.Width : i==2 ? layout.RowHeight : layout.sizes[i];
+            float knob=railStart+railWidth*(value-minimum[i])/(float)(maximum[i]-minimum[i]);
+            targets[60+i]=new RectangleF(railStart-9,y-14,railWidth+18,28);
+            Label(sliderLabels[i],474,y,120,secondary);
+            Box(railStart,y-2,railWidth,4,2,edge);
+            Box(railStart,y-2,knob-railStart,4,2,secondary);
+            int radius=hover==60+i || slider==i ? 7 : 5;
+            Box(knob-radius,y-radius,2*radius,2*radius,radius,ink);
+            Label(value+(i==3 ? "%" : " px"),951,y,85,ink,mono,12,right);
+        }
+        Label("Position",474,616,110,secondary);
+        for (int i=0;i<4;i++) Button(70+i,corners[i],598+i*111,600,106,layout.corner==i);
+        Line(474,648,1036,edge);
+        Label("Ping target",474,679,119,secondary);
+        Label(notice,26,747,742,ink);
+        Button(11,"Save settings",885,730,171,true);
+    }
     void GamingPanel(Sample s)
     {
         int y = height-184;
@@ -905,7 +1052,7 @@ class Pulse : Form
         if (scale <= 0) return;
         offsetX = (ClientSize.Width-1080*scale)/2;
         offsetY = (ClientSize.Height-height*scale)/2;
-        if (editing) address.SetBounds((int)(offsetX+528*scale),(int)(offsetY+444*scale),(int)(322*scale),26);
+        if (editing) address.SetBounds((int)(offsetX+601*scale),(int)(offsetY+668*scale),(int)(428*scale),26);
         canvas.TranslateTransform(offsetX,offsetY);
         canvas.ScaleTransform(scale,scale);
         if (history.Count > 0) DrawDashboard();
@@ -925,10 +1072,12 @@ class Pulse : Form
         int next = ControlAt(point);
         float y = (point.Y-offsetY)/scale;
         float nextX = y >= 354 && y <= height-241 ? (point.X-offsetX)/scale : -1;
-        if (nextX < 92 || nextX > 644) nextX = -1;
+        if (editing || nextX < 92 || nextX > 644) nextX = -1;
         if (next == hover && nextX == cursorX) return;
         hover = next;
         cursorX = nextX;
+        if (hover>=40 && hover<54) { Cursor=Cursors.SizeNS; return; }
+        if (hover>=60 && hover<64) { Cursor=Cursors.SizeWE; return; }
         Cursor = hover >= 0 ? Cursors.Hand : cursorX >= 0 ? Cursors.Cross : Cursors.Default;
         Invalidate();
     }
@@ -954,10 +1103,9 @@ class Pulse : Form
             dashboard = owner;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            ResizeRows();
             BackColor = background;
             // WinForms initializes the layered window only for opacity below 1.
-            Opacity = 0.98;
+            ResizeRows();
             ShowInTaskbar = false;
             TopMost = true;
             DoubleBuffered = true;
@@ -965,7 +1113,13 @@ class Pulse : Form
 
         public void ResizeRows()
         {
-            ClientSize = new Size(268,42+dashboard.shown.Count(v=>v)*22);
+            var options=dashboard.layout;
+            int rows=dashboard.shown.Count(v=>v);
+            ClientSize = new Size(options.Width,16+options.HeaderHeight+rows*options.RowHeight);
+            Opacity = options.sizes[3]/100.0;
+            var screen=Screen.PrimaryScreen.WorkingArea;
+            Location=new Point((options.corner & 1)==0 ? screen.Left+10 : screen.Right-Width-10,
+                options.corner<2 ? screen.Top+10 : screen.Bottom-Height-10);
             Invalidate();
         }
 
@@ -984,22 +1138,33 @@ class Pulse : Form
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            var g = e.Graphics;
+            Render(e.Graphics);
+        }
+
+        public void Render(Graphics g)
+        {
+            var options=dashboard.layout;
+            int size=options.sizes[1];
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var pen = new Pen(edge)) g.DrawRectangle(pen,0,0,Width-1,Height-1);
-            Wave(g,12,10,17,ink);
-            Write(g,"Pulse",36,19,66,14,ink,strong);
-            Write(g,dashboard.paused ? "Paused" : dashboard.ShortcutName,85,19,170,12,secondary,mono,right);
-            var s = dashboard.history.LastOrDefault();
-            if (s == null) return;
-            int y = 44;
-            for (int i=0;i<fields.Length;i++)
+            if (options.header)
+            {
+                int middle=8+options.HeaderHeight/2;
+                Wave(g,12,middle-8,17,ink);
+                Write(g,"Pulse",36,middle,54,14,ink,strong);
+                Write(g,dashboard.paused ? "Paused" : dashboard.ShortcutName,85,middle,Width-97,12,secondary,mono,right);
+            }
+            var s=dashboard.history.LastOrDefault();
+            if (s==null) return;
+            int y=8+options.HeaderHeight+options.RowHeight/2;
+            int split=Width*41/100;
+            foreach (int i in options.order)
             {
                 if (!dashboard.shown[i]) continue;
-                Write(g,fields[i],13,y,105,13,secondary,sans);
-                Write(g,Value(s,i),118,y,137,13,ink,mono,right);
-                y += 22;
+                Write(g,fields[i],12,y,split-14,size,secondary,sans);
+                Write(g,Value(s,i),split,y,Width-split-12,size,ink,mono,right);
+                y+=options.RowHeight;
             }
         }
     }
@@ -1096,8 +1261,7 @@ class Pulse : Form
         if (overlay.Visible) overlay.Hide();
         else
         {
-            var screen = Screen.PrimaryScreen.WorkingArea;
-            overlay.Location = new Point(screen.Left + 10, screen.Top + 10);
+            overlay.ResizeRows();
             overlay.Show();
         }
         Invalidate();
@@ -1345,10 +1509,16 @@ class Pulse : Form
         timer.Tick += (sender,e) => RefreshData();
         updateTimer.Tick += (sender,e) => CheckUpdates();
         Shown += (sender,e) => { RefreshData(); timer.Start(); CheckUpdates(); updateTimer.Start(); };
-        MouseMove += (sender,e) => TrackPointer(e.Location);
+        MouseDown += (sender,e) => BeginLayoutDrag(e);
+        MouseMove += (sender,e) => {
+            if (dragRow>=0 || slider>=0) DragLayout(e.Location);
+            else TrackPointer(e.Location);
+        };
+        MouseUp += (sender,e) => EndLayoutDrag();
+        MouseCaptureChanged += (sender,e) => { if (!Capture) EndLayoutDrag(); };
         MouseLeave += (sender,e) => TrackPointer(new Point(-1,-1));
         MouseClick += (sender,e) => {
-            if (history.Count == 0 || e.Button != MouseButtons.Left) return;
+            if (dragRow>=0 || slider>=0 || history.Count == 0 || e.Button != MouseButtons.Left) return;
             int action = ControlAt(e.Location);
             recording = action == 5 && !recording;
             notice = "";
@@ -1356,6 +1526,7 @@ class Pulse : Form
             if (action == 5) return;
             if (action == 10 && editing)
             {
+                layout=previousLayout;
                 previousRows.CopyTo(shown,0);
                 editing = false;
                 address.Visible = false;
@@ -1368,6 +1539,15 @@ class Pulse : Form
             {
                 if (captureRunning) connection.Dispose();
                 else StartFrames();
+                return;
+            }
+            if (action>=40)
+            {
+                if (action==64) layout.header=!layout.header;
+                else if (action==65) layout=new LayoutOptions();
+                else if (action>=70 && action<74) layout.corner=action-70;
+                else return;
+                overlay.ResizeRows();
                 return;
             }
             if (action >= 20)
