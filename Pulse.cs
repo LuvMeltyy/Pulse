@@ -171,12 +171,12 @@ class Pulse : Form
     }
 
     static Color Hex(string hex) { return ColorTranslator.FromHtml("#" + hex); }
-    readonly Color background = Hex("101318"), panel = Hex("191E26"), edge = Hex("2B323D"),
-        ink = Hex("F3F6FB"), muted = Hex("A2ADBF"), mint = Hex("57E4BB"), violet = Hex("B79AFF"),
-        gold = Hex("FFBA71"), blue = Hex("69BDFF");
+    readonly Color background = Hex("0C1017"), panel = Hex("151B25"), edge = Hex("2B323D"),
+        ink = Hex("F3F6FB"), muted = Hex("A2ADBF"), mint = Hex("54E8BF"), violet = Hex("B399FF"),
+        gold = Hex("FFBC66"), blue = Hex("69BDFF");
     Graphics canvas;
     float scale, offsetX, offsetY;
-    int height = 750;
+    int height = 800;
     readonly StringFormat format = new StringFormat(StringFormat.GenericTypographic)
         { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter,
           LineAlignment = StringAlignment.Center };
@@ -220,27 +220,27 @@ class Pulse : Form
         foreach (var p in history)
         {
             double value = metric(p);
-            if (p.time < now - seconds) continue;
+            if (p.time < now - span) continue;
             if (value < 0)
             {
-                Stroke(points, y+h, color);
+                Stroke(points, y+h, h, color);
                 points.Clear();
                 continue;
             }
-            points.Add(new PointF(x+w*(float)(1-(now-p.time)/seconds),y+h*(float)(1-value/max)));
+            points.Add(new PointF(x+w*(float)(1-(now-p.time)/span),y+h*(float)(1-value/max)));
         }
-        Stroke(points,y+h,color);
+        Stroke(points,y+h,h,color);
     }
 
-    void Stroke(List<PointF> points, float baseline, Color color)
+    void Stroke(List<PointF> points, float baseline, float plotHeight, Color color)
     {
         if (points.Count == 0) return;
         var end = points.Last();
         if (points.Count > 1)
         {
             using (var pen = new Pen(color,2.2f) { LineJoin = LineJoin.Round })
-            using (var fill = new LinearGradientBrush(new PointF(0,baseline-100),new PointF(0,baseline+1),
-                Color.FromArgb(95,color),Color.FromArgb(4,color)))
+            using (var fill = new LinearGradientBrush(new PointF(0,baseline-plotHeight-1),new PointF(0,baseline+1),
+                Color.FromArgb(52,color),Color.FromArgb(4,color)))
             {
                 canvas.DrawLines(pen, points.ToArray());
                 points.Add(new PointF(end.X,baseline));
@@ -251,26 +251,130 @@ class Pulse : Form
         Box(end.X-3,end.Y-3,6,6,3,color);
     }
 
-    void Row(int x, int y, string title, string value)
+    int hover = -1;
+    float cursorX = -1;
+    readonly bool[] visibleMetrics = { true, true, true };
+    readonly int[] periods = { 30, 60, 300 };
+    readonly Color raised = Hex("28323F"), grid = Hex("29313C");
+    readonly Dictionary<int, RectangleF> targets = new Dictionary<int, RectangleF>();
+
+    void Center(string text, float x, float y, float w, float size, Color color, bool bold = true)
     {
-        LabelAt(title,x,y,135,14,muted);
-        LabelAt(value,x+106,y,178,14,ink,true,true);
+        format.Alignment = StringAlignment.Center;
+        using (var font = new Font("Segoe UI",size,bold ? FontStyle.Bold : FontStyle.Regular,GraphicsUnit.Pixel))
+        using (var brush = new SolidBrush(color))
+            canvas.DrawString(text,font,brush,new RectangleF(x,y-size,w,size*2),format);
     }
 
-    void Card(int x, string title, string model, Color color, Func<Sample,double> metric,
+    void Button(int id, string caption, int x, int y, int width, int h, bool active = false)
+    {
+        targets[id] = new RectangleF(x,y,width,h);
+        Color fill = active ? mint : (hover == id ? raised : panel);
+        Box(x,y,width,h,9,fill,!active);
+        Center(caption,x,y+h/2-1,width,14,active ? background : ink);
+    }
+
+    static void Wave(Graphics graphics, float x, float y, float size, Color color)
+    {
+        var state = graphics.Save();
+        graphics.TranslateTransform(x,y);
+        graphics.ScaleTransform(size/36,size/36);
+        using (var pen = new Pen(color,3.8f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+            graphics.DrawLines(pen,new Point[] {new Point(2,19),new Point(9,19),new Point(14,4),
+                new Point(21,32),new Point(26,15),new Point(30,19),new Point(34,19)});
+        graphics.Restore(state);
+    }
+
+    void Header()
+    {
+        Wave(canvas,32,21,37,mint);
+        LabelAt("Pulse",81,38,116,29,ink,true);
+        Box(182,26,1,26,1,edge);
+        LabelAt("System monitor",202,38,180,16,muted);
+        Button(4,"",586,20,126,40);
+        LabelAt("Overlay",601,39,66,14,ink,true);
+        Box(664,31,34,18,9,overlay.Visible ? mint : Hex("475365"));
+        Box(overlay.Visible ? 683 : 667,34,12,12,6,overlay.Visible ? background : ink);
+        Button(5,recording ? "Press keys · Esc cancels" : "Change key    " + ShortcutName,724,20,256,40);
+        Button(3,paused ? "▶   Resume" : "Ⅱ   Pause",992,20,136,40,paused);
+        Line(32,79,1128,edge);
+        LabelAt("Overview",32,118,180,29,ink,true);
+        var status = paused ? gold : mint;
+        Box(184,115,8,8,4,status);
+        LabelAt(paused ? "Paused" : "Live",200,118,80,14,status,true);
+        string hint = localOnly && notice == "" ? "Shortcut works only while Pulse has focus." : notice;
+        LabelAt(hint,294,118,564,14,gold);
+        var uptime = TimeSpan.FromMilliseconds(GetTickCount64());
+        LabelAt(string.Format("Uptime    {0}d  {1:00}h  {2:00}m",uptime.Days,uptime.Hours,uptime.Minutes),
+            862,118,266,15,muted,false,true);
+    }
+
+    void Chip(int x, int y, int index, Color color)
+    {
+        var state = canvas.Save();
+        canvas.TranslateTransform(x,y);
+        using (var pen = new Pen(color,1.8f) {LineJoin=LineJoin.Round,StartCap=LineCap.Round,EndCap=LineCap.Round})
+        {
+            if (index == 0)
+            {
+                canvas.DrawRectangle(pen,4,4,16,16);
+                canvas.DrawRectangle(pen,9,9,6,6);
+                for (int i=7;i<=17;i+=5)
+                {
+                    canvas.DrawLine(pen,i,1,i,4);
+                    canvas.DrawLine(pen,i,20,i,23);
+                    canvas.DrawLine(pen,1,i,4,i);
+                    canvas.DrawLine(pen,20,i,23,i);
+                }
+            }
+            else if (index == 1)
+            {
+                canvas.DrawRectangle(pen,2,5,20,14);
+                canvas.DrawEllipse(pen,5,8,8,8);
+                canvas.DrawLine(pen,17,10,17,14);
+                canvas.DrawLine(pen,6,22,14,22);
+            }
+            else
+            {
+                canvas.DrawRectangle(pen,1,6,22,12);
+                for (int i=5;i<=20;i+=5)
+                {
+                    canvas.DrawLine(pen,i,10,i,14);
+                    canvas.DrawLine(pen,i,18,i,21);
+                }
+            }
+        }
+        canvas.Restore(state);
+    }
+
+    static string Usage(double value)
+    {
+        return value < 0 ? "—" : value.ToString("0") + "%";
+    }
+
+    void Card(int index, string title, string model, Color color, double usage,
         string key, string value, string key2, string value2)
     {
-        Box(x,144,332,320,16,panel,true);
-        x += 24;
-        Box(x,171,10,10,5,color);
-        LabelAt(title,x+20,175,250,18,ink,true);
-        LabelAt(model,x,202,286,14,muted);
-        double usage = metric(history.Last());
-        LabelAt(usage < 0 ? "—" : usage.ToString("0") + "%",x,251,200,48,ink,true);
-        for (int i=0; i<=3; i++) Line(x,292+24*i,x+284,edge);
-        Plot(x,292,284,72,metric,100,color);
-        Row(x,400,key,value);
-        Row(x,430,key2,value2);
+        int x = 32 + index*370;
+        Box(x,156,356,194,18,panel,true);
+        Box(x+20,177,38,38,11,Color.FromArgb(28,color));
+        Chip(x+27,184,index,color);
+        LabelAt(title,x+70,195,150,20,ink,true);
+        LabelAt(model,x+20,240,214,14,muted);
+        int cx = x+287;
+        const int cy = 222;
+        using (var track = new Pen(raised,9))
+        using (var arc = new Pen(color,9) {StartCap=LineCap.Round,EndCap=LineCap.Round})
+        {
+            canvas.DrawEllipse(track,cx-45,cy-45,90,90);
+            if (usage > 0) canvas.DrawArc(arc,cx-45,cy-45,90,90,-90,(float)Math.Min(360,usage*3.6));
+        }
+        Center(Usage(usage),cx-42,cy-1,84,usage >= 99.5 ? 23 : 27,ink);
+        Line(x+20,282,x+336,edge);
+        LabelAt(key,x+20,300,146,13,muted);
+        LabelAt(value,x+20,323,148,16,ink,true);
+        LabelAt(key2,x+178,300,158,13,muted);
+        LabelAt(value2,x+178,323,158,16,ink,true);
     }
 
     static string Rate(double bytes)
@@ -280,81 +384,114 @@ class Pulse : Form
             (bytes/1000).ToString("0.0")+" KB/s";
     }
 
+    double span;
+
+    void HistoryPanel(Sample s)
+    {
+        Box(32,366,694,height-440,18,panel,true);
+        LabelAt("Performance history",56,401,340,20,ink,true);
+        Box(517,383,187,38,11,background);
+        for (int i=0;i<3;i++)
+        {
+            int x = 521+i*60;
+            targets[i] = new RectangleF(x,386,59,32);
+            bool selected = seconds == periods[i];
+            if (selected || hover == i) Box(x,386,59,32,8,selected ? raised : panel);
+            Center(new[]{"30s","1m","5m"}[i],x,401,59,14,selected ? ink : muted);
+        }
+        Color[] colors = {mint,violet,gold};
+        string[] names = {"CPU","GPU","RAM"};
+        Func<Sample,double>[] metrics = {p=>p.cpu,p=>p.gpu,p=>p.ram};
+        int bottom = height-122;
+        int graphHeight = bottom-485;
+        for (int i=0;i<=4;i++)
+        {
+            float y = 485+graphHeight*i/4f;
+            LabelAt((100-i*25)+"%",45,y,49,13,muted,false,true);
+            using (var pen = new Pen(grid) { DashPattern = new float[]{4,5} })
+                canvas.DrawLine(pen,108,y,694,y);
+        }
+        for (int i=0;i<3;i++)
+        {
+            int x = 56+i*113;
+            targets[7+i] = new RectangleF(x-5,428,108,32);
+            if (hover == 7+i) Box(x-5,428,108,32,8,raised);
+            Box(x+2,440,9,9,5,visibleMetrics[i] ? colors[i] : muted);
+            LabelAt(names[i],x+19,443,46,14,visibleMetrics[i] ? ink : muted,true);
+            LabelAt(visibleMetrics[i] ? Usage(metrics[i](s)) : "Off",x+62,443,44,14,muted);
+            if (visibleMetrics[i]) Plot(108,485,586,graphHeight,metrics[i],100,colors[i]);
+        }
+        for (int i=0;i<=4;i++)
+        {
+            int age = (int)Math.Round(span*(4-i)/4);
+            Center(i==4 ? "Now" : age+"s ago",73+i*146.5f,bottom+23,70,12,muted,false);
+        }
+        if (cursorX < 108 || cursorX > 694) return;
+        double target = s.time - span*(694-cursorX)/586;
+        if (target < history[0].time - 0.5) return;
+        var sample = history.Where(p=>p.time >= s.time-span).OrderBy(p=>Math.Abs(p.time-target)).First();
+        float px = 694-(float)((s.time-sample.time)*586/span);
+        using (var pen = new Pen(muted)) canvas.DrawLine(pen,px,485,px,bottom);
+        float left = px > 536 ? px-155 : px+10;
+        Box(left,493,145,116,10,background,true);
+        LabelAt(Math.Round(s.time-sample.time)+"s ago",left+14,512,115,13,muted);
+        for (int i=0;i<3;i++)
+        {
+            LabelAt(names[i],left+14,538+i*24,55,14,colors[i],true);
+            LabelAt(Usage(metrics[i](sample)),left+68,538+i*24,62,14,ink,true,true);
+        }
+    }
+
     void DrawDashboard()
     {
         var s = history.Last();
-        Box(32,26,38,38,11,mint);
-        using (var pen = new Pen(background,2.7f) { LineJoin = LineJoin.Round })
-            canvas.DrawLines(pen,new Point[] { new Point(38,46),new Point(45,46),new Point(49,36),
-                new Point(54,54),new Point(58,44),new Point(64,44) });
-        LabelAt("Pulse",82,43,150,29,ink,true);
-        Box(204,25,120,40,10,overlay.Visible ? mint : panel,true);
-        LabelAt(overlay.Visible ? "Overlay on" : "Overlay off",226,44,96,14,overlay.Visible ? background : ink,true);
-        Box(334,25,282,40,10,panel,true);
-        LabelAt(recording ? "Press shortcut…   Esc cancels" : "Change key   ·   " + ShortcutName,
-            350,44,255,14,recording ? mint : ink,true);
-        LabelAt(localOnly && notice == "" ? "Shortcut works only while Pulse has focus." : notice,
-            350,79,340,13,gold);
-        Box(686,41,8,8,4,paused ? gold : mint);
-        LabelAt(paused ? "Paused" : "Live",702,44,74,14,paused ? gold : mint,true);
-        Box(778,25,174,40,10,panel,true);
-        int[] periods = {30,60,300};
-        for (int i=0; i<3; i++)
-        {
-            int x = 782+i*56;
-            bool selected = seconds == periods[i];
-            if (selected) Box(x,29,54,32,7,Hex("36404E"));
-            LabelAt(new[]{"30s","1m","5m"}[i],x+15,44,40,14,selected ? ink : muted,true);
-        }
-        Box(966,25,98,40,10,panel,true);
-        LabelAt(paused ? "Resume" : "Pause",paused ? 988 : 995,44,75,14,ink,true);
-        LabelAt("System overview",32,107,500,24,ink,true);
-        LabelAt("v" + currentVersion.ToString(3),261,109,80,14,muted);
-        bool ready = pending != null;
-        string caption = ready ? "Restart to update" : "Check for updates";
-        Box(348,92,168,34,9,ready ? mint : panel,true);
-        LabelAt(checking ? "Checking…" : caption,checking ? 392 : 370,108,144,14,
-            ready ? background : (checking ? muted : mint),true);
-        LabelAt(updateStatus,530,109,320,14,muted);
-        var uptime = TimeSpan.FromMilliseconds(GetTickCount64());
-        LabelAt(string.Format("Uptime   {0}d  {1:00}h  {2:00}m",uptime.Days,uptime.Hours,uptime.Minutes),
-            660,109,404,14,muted,false,true);
+        targets.Clear();
+        Header();
         var recent = history.Where(p => p.time >= s.time-seconds).ToArray();
-        double peak = recent.Max(p => p.cpu);
-        Card(32,"CPU",processor,mint,p=>p.cpu,"Logical processors",Environment.ProcessorCount.ToString(),
-            "Peak usage",peak < 0 ? "—" : peak.ToString("0")+"%");
-        Card(382,"GPU",s.graphics,violet,p=>p.gpu,"Temperature",s.temperature,"Video memory",s.vram);
-        Card(732,"Memory",s.total > 0 ? s.total.ToString("0.0")+" GiB usable RAM" : "Physical RAM",gold,
-            p=>p.ram,"In use",s.total > 0 ? s.used.ToString("0.0")+" GiB" : "—",
+        span = Math.Min(seconds,Math.Max(8,Math.Ceiling((s.time-history[0].time)/4)*4));
+        Card(0,"CPU",processor,mint,s.cpu,"Logical processors",Environment.ProcessorCount.ToString(),
+            "Peak usage",Usage(recent.Max(p=>p.cpu)));
+        Card(1,"GPU",s.graphics,violet,s.gpu,"Temperature",s.temperature,"Video memory",s.vram);
+        Card(2,"Memory",s.total > 0 ? s.total.ToString("0.0")+" GiB usable RAM" : "Physical RAM",gold,
+            s.ram,"In use",s.total > 0 ? s.used.ToString("0.0")+" GiB" : "—",
             "Available",s.total > 0 ? (s.total-s.used).ToString("0.0")+" GiB" : "—");
+        HistoryPanel(s);
 
-        Box(32,482,507,height-514,16,panel,true);
-        LabelAt("Network",56,514,240,19,ink,true);
-        LabelAt("All adapters",310,515,205,14,muted,false,true);
-        LabelAt("↓  Download",56,556,200,15,blue,true);
-        LabelAt("↑  Upload",290,556,190,15,mint,true);
-        LabelAt(Rate(s.down),56,587,225,25,ink,true);
-        LabelAt(Rate(s.up),290,587,225,25,ink,true);
-        int graphHeight = height-678;
-        for (int i=0; i<=3; i++) Line(56,622+graphHeight*i/3f,515,edge);
-        double ceiling = Math.Max(1000,recent.Max(p=>Math.Max(p.down,p.up))*1.1);
-        Plot(56,622,459,graphHeight,p=>p.down,ceiling,blue);
-        Plot(56,622,459,graphHeight,p=>p.up,ceiling,mint);
+        Box(742,366,386,160,18,panel,true);
+        LabelAt("Network",764,396,170,19,ink,true);
+        LabelAt("All adapters",950,396,156,13,muted,false,true);
+        for (int i=0;i<2;i++)
+        {
+            int x = 764+i*183;
+            var color = i==0 ? blue : violet;
+            LabelAt(i==0 ? "↓  Download" : "↑  Upload",x,430,155,14,color,true);
+            LabelAt(Rate(i==0 ? s.down : s.up),x,457,168,21,ink,true);
+            Func<Sample,double> metric = p=>i==0 ? p.down : p.up;
+            Line(x,509,x+155,edge);
+            Plot(x,481,155,28,metric,Math.Max(1000,recent.Max(metric)*1.1),color);
+        }
 
-        Box(557,482,507,height-514,16,panel,true);
-        LabelAt("Storage",581,514,230,19,ink,true);
-        LabelAt("Used / Total",840,515,200,14,muted,false,true);
-        int y = 556;
+        Box(742,542,386,height-616,18,panel,true);
+        LabelAt("Storage",764,572,165,19,ink,true);
+        LabelAt("Used / Total",950,572,156,13,muted,false,true);
+        int y = 606;
         foreach (var disk in s.disks)
         {
             float ratio = (float)(disk.used/disk.total);
-            LabelAt(disk.name,581,y,45,15,ink,true);
-            LabelAt(ratio.ToString("0%"),621,y,95,14,ratio >= .9 ? gold : muted,true);
-            LabelAt(string.Format("{0:0.0} / {1:0.0} GiB",disk.used,disk.total),740,y,300,14,muted,false,true);
-            Box(581,y+18,459,7,4,edge);
-            Box(581,y+18,459*ratio,7,4,ratio >= .9 ? gold : blue);
-            y += 54;
+            var color = ratio >= .9 ? Hex("FF906B") : blue;
+            LabelAt(disk.name,764,y,32,15,ink,true);
+            LabelAt(ratio.ToString("0%"),798,y,68,14,color,true);
+            LabelAt(string.Format("{0:0.0} / {1:0.0} GiB",disk.used,disk.total),870,y,236,14,muted,false,true);
+            Box(764,y+15,342,6,3,raised);
+            Box(764,y+15,342*ratio,6,3,color);
+            y += 42;
         }
+        int footer = height-38;
+        LabelAt("Pulse   v" + currentVersion.ToString(3),34,footer,235,14,muted,true);
+        LabelAt(updateStatus,420,footer,506,14,muted,false,true);
+        Button(6,checking ? "Checking…" : pending == null ? "Check for updates" : "Restart to update",
+            946,footer-18,182,38,pending != null);
+        if (checking) targets.Remove(6);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -363,10 +500,10 @@ class Pulse : Form
         canvas.Clear(background);
         canvas.SmoothingMode = SmoothingMode.AntiAlias;
         canvas.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        height = 750 + (history.Count == 0 ? 0 : Math.Max(0,history.Last().disks.Count-3)*54);
-        scale = Math.Min(ClientSize.Width/1096f,ClientSize.Height/(float)height);
+        height = 800 + (history.Count == 0 ? 0 : Math.Max(0,history.Last().disks.Count-3)*42);
+        scale = Math.Min(ClientSize.Width/1160f,ClientSize.Height/(float)height);
         if (scale <= 0) return;
-        offsetX = (ClientSize.Width-1096*scale)/2;
+        offsetX = (ClientSize.Width-1160*scale)/2;
         offsetY = (ClientSize.Height-height*scale)/2;
         canvas.TranslateTransform(offsetX,offsetY);
         canvas.ScaleTransform(scale,scale);
@@ -377,13 +514,22 @@ class Pulse : Form
     int ControlAt(Point point)
     {
         float x = (point.X-offsetX)/scale, y = (point.Y-offsetY)/scale;
-        if (x >= 348 && x <= 516 && y >= 92 && y <= 126) return checking ? -1 : 6;
-        if (y < 25 || y > 65) return -1;
-        if (x >= 966 && x <= 1064) return 3;
-        if (x >= 204 && x <= 324) return 4;
-        if (x >= 334 && x <= 616) return 5;
-        if (x >= 782 && x < 950) return (int)((x-782)/56);
+        foreach (var target in targets)
+            if (target.Value.Contains(x,y)) return target.Key;
         return -1;
+    }
+
+    void TrackPointer(Point point)
+    {
+        int next = ControlAt(point);
+        float y = (point.Y-offsetY)/scale;
+        float nextX = y >= 485 && y <= height-122 ? (point.X-offsetX)/scale : -1;
+        if (nextX < 108 || nextX > 694) nextX = -1;
+        if (next == hover && nextX == cursorX) return;
+        hover = next;
+        cursorX = nextX;
+        Cursor = hover >= 0 ? Cursors.Hand : cursorX >= 0 ? Cursors.Cross : Cursors.Default;
+        Invalidate();
     }
 
     void Toggle()
@@ -407,9 +553,9 @@ class Pulse : Form
             dashboard = owner;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            ClientSize = new Size(288, 122);
+            ClientSize = new Size(282, 144);
             BackColor = owner.background;
-            Opacity = 0.9;
+            Opacity = 0.93;
             ShowInTaskbar = false;
             TopMost = true;
             DoubleBuffered = true;
@@ -428,26 +574,39 @@ class Pulse : Form
             }
         }
 
-        static string Percent(double value)
-        {
-            return value < 0 ? "—" : value.ToString("0") + "%";
-        }
-
         protected override void OnPaint(PaintEventArgs e)
         {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Wave(g,12,10,19,dashboard.mint);
             var s = dashboard.history.LastOrDefault();
-            using (var font = new Font("Segoe UI", 14, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var bold = new Font("Segoe UI",14,FontStyle.Bold,GraphicsUnit.Pixel))
+            using (var regular = new Font("Segoe UI",13,FontStyle.Regular,GraphicsUnit.Pixel))
             {
-                Action<int, string, string, Color> row = (y, name, value, color) => {
-                    TextRenderer.DrawText(e.Graphics, name, font, new Point(9, y), color);
-                    TextRenderer.DrawText(e.Graphics, value, font, new Point(64, y), dashboard.ink);
-                };
-                row(7, "Pulse", dashboard.paused ? "Paused" : dashboard.ShortcutName, dashboard.muted);
+                TextRenderer.DrawText(g,"Pulse",bold,new Point(36,9),dashboard.ink);
+                TextRenderer.DrawText(g,dashboard.paused ? "Paused" : dashboard.ShortcutName,regular,
+                    new Rectangle(84,8,186,23),dashboard.muted,TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
                 if (s == null) return;
-                row(29, "CPU", Percent(s.cpu), dashboard.mint);
-                row(51, "GPU", Percent(s.gpu) + "    " + s.temperature, dashboard.violet);
-                row(73, "RAM", Percent(s.ram) + "    " + s.used.ToString("0.0") + " GiB", dashboard.gold);
-                row(95, "NET", "↓ " + Rate(s.down) + "  ↑ " + Rate(s.up), dashboard.blue);
+                double[] values = {s.cpu,s.gpu,s.ram};
+                Color[] colors = {dashboard.mint,dashboard.violet,dashboard.gold};
+                string[] details = { "",s.temperature,s.total > 0 ? s.used.ToString("0.0")+" GiB" : "" };
+                string[] labels = {"CPU","GPU","RAM"};
+                for (int i=0;i<3;i++)
+                {
+                    int y = 38+i*24;
+                    TextRenderer.DrawText(g,labels[i],bold,new Point(10,y),colors[i]);
+                    TextRenderer.DrawText(g,Usage(values[i]),bold,new Point(55,y),dashboard.ink);
+                    using (var track = new Pen(dashboard.raised,5))
+                    using (var bar = new Pen(colors[i],5))
+                    {
+                        g.DrawLine(track,112,y+10,193,y+10);
+                        if (values[i] > 0) g.DrawLine(bar,112,y+10,112+(float)values[i]*.81f,y+10);
+                    }
+                    TextRenderer.DrawText(g,details[i],regular,new Rectangle(197,y,73,20),
+                        dashboard.ink,TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                }
+                TextRenderer.DrawText(g,"↓ "+Rate(s.down),bold,new Point(10,114),dashboard.blue);
+                TextRenderer.DrawText(g,"↑ "+Rate(s.up),bold,new Point(147,114),dashboard.violet);
             }
         }
     }
@@ -514,6 +673,8 @@ class Pulse : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        int dark = 1;
+        DwmSetWindowAttribute(Handle,20,ref dark,sizeof(int));
         int saved;
         try
         {
@@ -736,9 +897,30 @@ class Pulse : Form
         catch (UnauthorizedAccessException) {}
     }
 
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    [DllImport("user32.dll")]
+    static extern bool DestroyIcon(IntPtr icon);
+
+    Icon PulseIcon()
+    {
+        using (var bitmap = new Bitmap(64,64))
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.Clear(background);
+            Wave(graphics,6,6,52,mint);
+            IntPtr handle = bitmap.GetHicon();
+            try { return (Icon)Icon.FromHandle(handle).Clone(); }
+            finally { DestroyIcon(handle); }
+        }
+    }
+
     public Pulse()
     {
         overlay = new Overlay(this);
+        Icon = PulseIcon();
         FormClosed += (sender,e) => { timer.Stop(); updateTimer.Stop(); overlay.Dispose(); InstallOnExit(); };
         Deactivate += (sender,e) => { recording = false; Invalidate(); };
         Text = "Pulse  •  PC Dashboard";
@@ -748,11 +930,12 @@ class Pulse : Form
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(740,540);
         var area = Screen.PrimaryScreen.WorkingArea;
-        ClientSize = new Size(Math.Min(1096,area.Width-40),Math.Min(750,area.Height-70));
+        ClientSize = new Size(Math.Min(1160,area.Width-40),Math.Min(800,area.Height-70));
         timer.Tick += (sender,e) => RefreshData();
         updateTimer.Tick += (sender,e) => CheckUpdates();
         Shown += (sender,e) => { RefreshData(); timer.Start(); CheckUpdates(); updateTimer.Start(); };
-        MouseMove += (sender,e) => Cursor = ControlAt(e.Location) >= 0 ? Cursors.Hand : Cursors.Default;
+        MouseMove += (sender,e) => TrackPointer(e.Location);
+        MouseLeave += (sender,e) => TrackPointer(new Point(-1,-1));
         MouseClick += (sender,e) => {
             if (history.Count == 0 || e.Button != MouseButtons.Left) return;
             int action = ControlAt(e.Location);
@@ -760,6 +943,14 @@ class Pulse : Form
             notice = "";
             Invalidate();
             if (action == 5) return;
+            if (action >= 7)
+            {
+                int index = action-7;
+                if (visibleMetrics[index] && visibleMetrics.Count(v=>v) == 1)
+                    for (int i=0;i<3;i++) visibleMetrics[i] = true;
+                else visibleMetrics[index] = !visibleMetrics[index];
+                return;
+            }
             if (action == 6)
             {
                 if (pending == null) CheckUpdates();
@@ -772,7 +963,7 @@ class Pulse : Form
             }
             if (action == 4) ToggleOverlay();
             else if (action == 3) Toggle();
-            else if (action >= 0) { seconds = new[]{30,60,300}[action]; Invalidate(); }
+            else if (action >= 0) { seconds = periods[action]; Invalidate(); }
         };
         KeyDown += (sender,e) => { if (e.KeyCode == Keys.Space && history.Count > 0) Toggle(); };
     }
