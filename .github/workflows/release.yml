@@ -1,0 +1,30 @@
+name: Release Pulse
+on:
+  push:
+    branches: [main]
+    paths: ['Pulse.cs', '.github/workflows/release.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-pulse
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and publish
+        if: hashFiles('Pulse.cs') != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "1.0.$env:GITHUB_RUN_NUMBER"
+          (Get-Content Pulse.cs -Raw).Replace('AssemblyVersion("1.0.0.0")', "AssemblyVersion(`"$version.0`")") | Set-Content Pulse.cs -Encoding utf8
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /optimize+ /r:System.Web.Extensions.dll /out:Pulse.exe Pulse.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
+          if ([Reflection.AssemblyName]::GetAssemblyName("$PWD\Pulse.exe").Version.ToString(3) -ne $version) { throw 'Version mismatch' }
+          gh release create "v$version" Pulse.exe --target $env:GITHUB_SHA --title "Pulse $version" --generate-notes
