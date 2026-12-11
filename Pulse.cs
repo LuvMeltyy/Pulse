@@ -866,12 +866,24 @@ class Pulse : Form
             }
             catch (ArgumentException) { } // Parent already exited.
             var installed = AssemblyName.GetAssemblyName(target);
-            if (installed.Name != "Pulse" || installed.Version >= currentVersion) return;
-            File.Copy(Application.ExecutablePath, temp);
-            File.Replace(temp, target, null);
+            if (installed.Name != "Pulse") throw new InvalidDataException();
+            if (installed.Version < currentVersion)
+            {
+                File.Copy(Application.ExecutablePath, temp);
+                File.Replace(temp, target, null);
+            }
+
+            // Another updater may have already installed this version while Pulse was closing.
             if (restart)
             {
-                try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = false }); }
+                try
+                {
+                    Process.Start(new ProcessStartInfo(target)
+                    {
+                        UseShellExecute = false,
+                        WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(target))
+                    });
+                }
                 catch (Exception) { MessageBox.Show("Update installed. Open Pulse again to continue.", "Pulse"); }
             }
         }
