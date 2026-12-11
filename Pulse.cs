@@ -309,7 +309,13 @@ class Pulse : Form
         Box(966,25,98,40,10,panel,true);
         LabelAt(paused ? "Resume" : "Pause",paused ? 988 : 995,44,75,14,ink,true);
         LabelAt("System overview",32,107,500,24,ink,true);
-        LabelAt("v" + currentVersion.ToString(3) + "   ·   " + updateStatus,270,109,435,14,muted);
+        LabelAt("v" + currentVersion.ToString(3),261,109,80,14,muted);
+        bool ready = pending != null;
+        string caption = ready ? "Restart to update" : "Check for updates";
+        Box(348,92,168,34,9,ready ? mint : panel,true);
+        LabelAt(checking ? "Checking…" : caption,checking ? 392 : 370,108,144,14,
+            ready ? background : (checking ? muted : mint),true);
+        LabelAt(updateStatus,530,109,320,14,muted);
         var uptime = TimeSpan.FromMilliseconds(GetTickCount64());
         LabelAt(string.Format("Uptime   {0}d  {1:00}h  {2:00}m",uptime.Days,uptime.Hours,uptime.Minutes),
             660,109,404,14,muted,false,true);
@@ -371,6 +377,7 @@ class Pulse : Form
     int ControlAt(Point point)
     {
         float x = (point.X-offsetX)/scale, y = (point.Y-offsetY)/scale;
+        if (x >= 348 && x <= 516 && y >= 92 && y <= 126) return checking ? -1 : 6;
         if (y < 25 || y > 65) return -1;
         if (x >= 966 && x <= 1064) return 3;
         if (x >= 204 && x <= 324) return 4;
@@ -571,9 +578,9 @@ class Pulse : Form
     static readonly string dataFolder = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LuvMeltyy", "Pulse");
     readonly Timer updateTimer = new Timer { Interval = 6 * 60 * 60 * 1000 };
-    bool checking;
+    bool checking, restartAfterUpdate;
     byte[] pending;
-    string updateStatus = "Checking for updates…";
+    string updateStatus = "";
 
     public class Release
     {
@@ -645,10 +652,12 @@ class Pulse : Form
     {
         if (checking || pending != null) return;
         checking = true;
+        updateStatus = "";
+        Invalidate();
         try
         {
             pending = await System.Threading.Tasks.Task.Run(() => DownloadUpdate());
-            updateStatus = pending == null ? "Up to date" : "Update ready · installs on exit";
+            updateStatus = pending == null ? "Up to date · " + DateTime.Now.ToString("HH:mm:ss") : "Update ready · installs on exit";
         }
         catch (Exception) { updateStatus = "Update check failed · will retry"; }
         finally
@@ -668,7 +677,8 @@ class Pulse : Form
             using (var output = new FileStream(helper, FileMode.CreateNew, FileAccess.Write))
                 output.Write(pending, 0, pending.Length);
             if (AssemblyName.GetAssemblyName(helper).Version <= currentVersion) throw new InvalidDataException();
-            Process.Start(new ProcessStartInfo(helper, "--install " + Process.GetCurrentProcess().Id +
+            Process.Start(new ProcessStartInfo(helper, (restartAfterUpdate ? "--restart " : "--install ") +
+                Process.GetCurrentProcess().Id +
                 " \"" + Application.ExecutablePath + "\"") { UseShellExecute = false });
         }
         catch (Exception) { ShowUpdateError(); }
@@ -680,7 +690,7 @@ class Pulse : Form
             "Pulse update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
-    static void Install(string target, int pid)
+    static void Install(string target, int pid, bool restart)
     {
         string temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -695,6 +705,11 @@ class Pulse : Form
             if (installed.Name != "Pulse" || installed.Version >= currentVersion) return;
             File.Copy(Application.ExecutablePath, temp);
             File.Replace(temp, target, null);
+            if (restart)
+            {
+                try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = false }); }
+                catch (Exception) { MessageBox.Show("Update installed. Open Pulse again to continue.", "Pulse"); }
+            }
         }
         catch (Exception) { ShowUpdateError(); }
         finally
@@ -745,6 +760,16 @@ class Pulse : Form
             notice = "";
             Invalidate();
             if (action == 5) return;
+            if (action == 6)
+            {
+                if (pending == null) CheckUpdates();
+                else
+                {
+                    restartAfterUpdate = true;
+                    Close();
+                }
+                return;
+            }
             if (action == 4) ToggleOverlay();
             else if (action == 3) Toggle();
             else if (action >= 0) { seconds = new[]{30,60,300}[action]; Invalidate(); }
@@ -756,9 +781,9 @@ class Pulse : Form
     static void Main(string[] args)
     {
         int pid;
-        if (args.Length == 3 && args[0] == "--install" && int.TryParse(args[1], out pid))
+        if (args.Length == 3 && (args[0] == "--install" || args[0] == "--restart") && int.TryParse(args[1], out pid))
         {
-            Install(args[2], pid);
+            Install(args[2], pid, args[0] == "--restart");
             return;
         }
         CleanUpdates();
