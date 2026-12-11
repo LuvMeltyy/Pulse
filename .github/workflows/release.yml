@@ -22,9 +22,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $fontRoot = 'https://raw.githubusercontent.com/vercel/geist-font/d07fbc10040381664adb11ca590ba9402ee1914c'
+          $fonts = @{
+            'fonts/Geist/ttf/Geist-Regular.ttf' = '85A1C6B18A6B0A06DFE9FD4F6D6A5D4979F74EC861EAEF4BC7868B5492B8A117'
+            'fonts/Geist/ttf/Geist-SemiBold.ttf' = 'B9F52322D6D20A7FF1E7FE1310FF12EC851AEBB83D24F8B4F1D4149298F489B2'
+            'fonts/GeistMono/ttf/GeistMono-Regular.ttf' = '5A0DE4B3D54AB272F76A1D8C84B7FB24C67BBEC6591D5300E61C7BC10094B6C8'
+            'OFL.txt' = '021CAA749F89FECD7C2E40A50499DE29E84D2BC19251659B47D499C2FBFFFC17'
+          }
+          foreach ($entry in $fonts.GetEnumerator()) {
+            $file = Split-Path $entry.Key -Leaf
+            Invoke-WebRequest "$fontRoot/$($entry.Key)" -OutFile $file
+            if ((Get-FileHash $file).Hash -ne $entry.Value) { throw "Checksum mismatch for $file" }
+          }
           $version = "1.0.$env:GITHUB_RUN_NUMBER"
           (Get-Content Pulse.cs -Raw).Replace('AssemblyVersion("1.0.0.0")', "AssemblyVersion(`"$version.0`")") | Set-Content Pulse.cs -Encoding utf8
-          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /optimize+ /r:System.Web.Extensions.dll /out:Pulse.exe Pulse.cs
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /optimize+ /r:System.Web.Extensions.dll /resource:Geist-Regular.ttf /resource:Geist-SemiBold.ttf /resource:GeistMono-Regular.ttf /resource:OFL.txt /out:Pulse.exe Pulse.cs
           if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
           if ([Reflection.AssemblyName]::GetAssemblyName("$PWD\Pulse.exe").Version.ToString(3) -ne $version) { throw 'Version mismatch' }
           gh release create "v$version" Pulse.exe --target $env:GITHUB_SHA --title "Pulse $version" --generate-notes
