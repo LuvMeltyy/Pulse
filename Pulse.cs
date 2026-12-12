@@ -360,9 +360,9 @@ class Pulse : Form
         }
     }
 
-    static readonly string[] sliderLabels = {"Width","Text size","Row height","Opacity"};
-    static readonly int[] minimum = {200,11,16,25};
-    static readonly int[] maximum = {520,22,42,99};
+    static readonly string[] sliderLabels = {"Width","Text size","Row height","Background opacity","Text opacity"};
+    static readonly int[] minimum = {200,11,16,0,0};
+    static readonly int[] maximum = {520,22,42,100,100};
     static readonly string[] corners = {"Top left","Top right","Bottom left","Bottom right"};
 
     class LayoutOptions
@@ -370,6 +370,8 @@ class Pulse : Form
         public int[] order = Enumerable.Range(0,fields.Length).ToArray();
         public int[] sizes = {268,13,22,98};
         public bool header = true;
+        public bool showBackground = true;
+        public int textOpacity = 100;
         public int corner;
         public bool horizontal;
         public int stripWidth; // Zero follows the available desktop width.
@@ -388,12 +390,12 @@ class Pulse : Form
         public LayoutOptions Copy()
         {
             return new LayoutOptions { order=(int[])order.Clone(), sizes=(int[])sizes.Clone(),
-                header=header,corner=corner,horizontal=horizontal,stripWidth=stripWidth };
+                header=header,corner=corner,textOpacity=textOpacity,showBackground=showBackground,horizontal=horizontal,stripWidth=stripWidth };
         }
 
         public string Serialize()
         {
-            return string.Join(",",order.Concat(sizes).Concat(new[]{header ? 1 : 0,corner,horizontal ? 1 : 0,stripWidth}));
+            return string.Join(",",order.Concat(sizes).Concat(new[]{header ? 1 : 0,corner,horizontal ? 1 : 0,stripWidth,showBackground ? 1 : 0,textOpacity}));
         }
 
         public static LayoutOptions Parse(string line)
@@ -401,7 +403,7 @@ class Pulse : Form
             var result = new LayoutOptions();
             string[] parts = line.Split(',');
             int n=fields.Length;
-            if (parts.Length != n+6 && parts.Length != n+8) return result;
+            if (parts.Length != n+6 && parts.Length != n+8 && parts.Length != n+10) return result;
             var numbers = new int[parts.Length];
             for (int i=0;i<parts.Length;i++)
                 if (!int.TryParse(parts[i],out numbers[i])) return result;
@@ -413,10 +415,16 @@ class Pulse : Form
             Array.Copy(numbers,n,result.sizes,0,4);
             result.header = numbers[n+4]!=0;
             result.corner = numbers[n+5];
-            if (parts.Length==n+8)
+            result.textOpacity=result.sizes[3]; // Migrate the previous whole-window opacity.
+            if (parts.Length>=n+8)
             {
                 result.horizontal = numbers[n+6]==1;
                 if (numbers[n+7]>=320) result.stripWidth=numbers[n+7];
+            }
+            if (parts.Length==n+10)
+            {
+                result.showBackground=numbers[n+8]!=0;
+                result.textOpacity=Math.Max(0,Math.Min(100,numbers[n+9]));
             }
             return result;
         }
@@ -459,8 +467,8 @@ class Pulse : Form
                 return;
             }
             int value = minimum[slider]+(int)Math.Round(ratio*(maximum[slider]-minimum[slider]));
-            if (value==layout.sizes[slider]) return;
-            layout.sizes[slider] = value;
+            if (slider==4) layout.textOpacity=value;
+            else layout.sizes[slider]=value;
             overlay.ResizeRows();
             Invalidate();
         }
@@ -471,6 +479,7 @@ class Pulse : Form
         if (!editing || e.Button!=MouseButtons.Left) return;
         int action = ControlAt(e.Location);
         if (action>=40 && action<40+fields.Length) dragRow=action-40;
+        else if (action==68) slider=4;
         else if (action>=60 && action<64) slider=action-60;
         else return;
         Capture=true;
@@ -496,17 +505,12 @@ class Pulse : Form
         Box(470,135,570,229,6,raised);
         using (var bitmap = new Bitmap(overlay.Width,overlay.Height))
         using (var g = Graphics.FromImage(bitmap))
-        using (var attributes = new System.Drawing.Imaging.ImageAttributes())
         {
-            g.Clear(background);
             overlay.Render(g);
-            var matrix = new System.Drawing.Imaging.ColorMatrix();
-            matrix.Matrix33 = layout.sizes[3]/100f;
-            attributes.SetColorMatrix(matrix);
             float fit = Math.Min(1f,Math.Min(548f/bitmap.Width,211f/bitmap.Height));
             int w = (int)(bitmap.Width*fit), h = (int)(bitmap.Height*fit);
             var destination = new Rectangle(755-w/2,249-h/2,w,h);
-            canvas.DrawImage(bitmap,destination,0,0,bitmap.Width,bitmap.Height,GraphicsUnit.Pixel,attributes);
+            canvas.DrawImage(bitmap,destination,0,0,bitmap.Width,bitmap.Height,GraphicsUnit.Pixel);
         }
     }
 
@@ -535,12 +539,13 @@ class Pulse : Form
         Preview();
         Box(454,394,602,316,8,panel,true);
         Label("Appearance",474,420,148,ink,strong,15);
+        Button(69,layout.showBackground ? "Hide background" : "Show background",616,405,162);
         Button(64,layout.header ? "Hide header" : "Show header",787,405,126);
         Button(65,"Reset layout",921,405,116);
-        for (int i=0;i<4;i++)
+        for (int i=0;i<5;i++)
         {
-            int y=460+37*i;
-            int value=i==0 ? layout.Width : i==2 ? layout.RowHeight : layout.sizes[i];
+            int y=453+31*i;
+            int value=i==4 ? layout.textOpacity : i==0 ? layout.Width : i==2 ? layout.RowHeight : layout.sizes[i];
             float knob=railStart+railWidth*(value-minimum[i])/(float)(maximum[i]-minimum[i]);
             bool strip=i==0 && layout.horizontal;
             if (strip)
@@ -548,13 +553,14 @@ class Pulse : Form
                 value=layout.StripLimit;
                 knob=railStart+railWidth*(value-320)/(float)Math.Max(1,Screen.PrimaryScreen.WorkingArea.Width-340);
             }
-            targets[60+i]=new RectangleF(railStart-9,y-14,railWidth+18,28);
+            int id=i==4 ? 68 : 60+i;
+            targets[id]=new RectangleF(railStart-9,y-14,railWidth+18,28);
             Label(strip ? "Max width" : sliderLabels[i],474,y,120,secondary);
             Box(railStart,y-2,railWidth,4,2,edge);
             Box(railStart,y-2,knob-railStart,4,2,secondary);
-            int radius=hover==60+i || slider==i ? 7 : 5;
+            int radius=hover==id || slider==i ? 7 : 5;
             Box(knob-radius,y-radius,2*radius,2*radius,radius,ink);
-            Label(strip && layout.stripWidth==0 ? "Auto" : value+(i==3 ? "%" : " px"),951,y,85,ink,mono,12,right);
+            Label(strip && layout.stripWidth==0 ? "Auto" : value+(i>=3 ? "%" : " px"),951,y,85,ink,mono,12,right);
         }
         Label("Position",474,616,110,secondary);
         for (int i=0;i<4;i++) Button(70+i,corners[i],598+i*111,600,106,layout.corner==i);
@@ -720,7 +726,7 @@ class Pulse : Form
                     breakChart = false;
                 }
                 history.Add(sample);
-                overlay.Invalidate();
+                overlay.RefreshSurface();
                 Invalidate();
             }
         }
@@ -1108,7 +1114,7 @@ class Pulse : Form
         hover = next;
         cursorX = nextX;
         if (hover>=40 && hover<54) { Cursor=Cursors.SizeNS; return; }
-        if (hover>=60 && hover<64) { Cursor=Cursors.SizeWE; return; }
+        if ((hover>=60 && hover<64) || hover==68) { Cursor=Cursors.SizeWE; return; }
         Cursor = hover >= 0 ? Cursors.Hand : cursorX >= 0 ? Cursors.Cross : Cursors.Default;
         Invalidate();
     }
@@ -1116,7 +1122,7 @@ class Pulse : Form
     void Toggle()
     {
         paused = !paused;
-        overlay.Invalidate();
+        overlay.RefreshSurface();
         if (!paused)
         {
             breakChart = true;
@@ -1135,7 +1141,6 @@ class Pulse : Form
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             BackColor = background;
-            // WinForms initializes the layered window only for opacity below 1.
             ResizeRows();
             ShowInTaskbar = false;
             TopMost = true;
@@ -1177,10 +1182,10 @@ class Pulse : Form
             if (options.header)
             {
                 int middle=4+options.RowHeight/2;
-                if (dashboard.paused) Write(g,"Ⅱ",12,middle,20,14,ink,strong,center);
-                else Wave(g,13,middle-9,18,ink);
+                if (dashboard.paused) Write(g,"Ⅱ",12,middle,20,14,Foreground(ink),strong,center);
+                else Wave(g,13,middle-9,18,Foreground(ink));
             }
-            using (var divider=new Pen(raised))
+            using (var divider=new Pen(Foreground(raised)))
             {
                 foreach (int i in options.order)
                 {
@@ -1189,10 +1194,10 @@ class Pulse : Form
                     int middle=cell.Y+cell.Height/2;
                     if (cell.X>0) g.DrawLine(divider,cell.X,middle-size/2,cell.X,middle+size/2);
                     int labelWidth=(int)Math.Ceiling(stripLabels[i].Length*size*.61)+2;
-                    Write(g,stripLabels[i],cell.X+10,middle,labelWidth,size,secondary,mono);
+                    Write(g,stripLabels[i],cell.X+10,middle,labelWidth,size,Foreground(secondary),mono);
                     string value=Value(sample,i);
                     if (i==3 && value=="Unavailable") value="—";
-                    Write(g,value,cell.X+labelWidth+14,middle,cell.Width-labelWidth-20,size,ink,mono,center);
+                    Write(g,value,cell.X+labelWidth+14,middle,cell.Width-labelWidth-20,size,Foreground(ink),mono,center);
                 }
             }
         }
@@ -1202,11 +1207,10 @@ class Pulse : Form
             var options=dashboard.layout;
             int rows=dashboard.shown.Count(v=>v);
             ClientSize = options.horizontal ? ArrangeStrip(options) : new Size(options.Width,16+options.HeaderHeight+rows*options.RowHeight);
-            Opacity = options.sizes[3]/100.0;
             var screen=Screen.PrimaryScreen.WorkingArea;
             Location=new Point((options.corner & 1)==0 ? screen.Left+10 : screen.Right-Width-10,
                 options.corner<2 ? screen.Top+10 : screen.Bottom-Height-10);
-            Invalidate();
+            RefreshSurface();
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -1217,14 +1221,79 @@ class Pulse : Form
             {
                 var options = base.CreateParams;
                 // Layered, mouse-transparent tool window that cannot take focus.
-                options.ExStyle |= 0x20 | 0x80 | 0x08000000;
+                options.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000;
                 return options;
             }
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnVisibleChanged(EventArgs e)
         {
-            Render(e.Graphics);
+            base.OnVisibleChanged(e);
+            RefreshSurface();
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DibInfo
+        {
+            public uint headerSize;
+            public int width, height;
+            public ushort planes, bits;
+            public uint compression, imageSize;
+            public int xResolution, yResolution;
+            public uint colors, importantColors;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack=1)]
+        struct Blend
+        {
+            public byte operation, flags, opacity, alphaFormat;
+        }
+
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref DibInfo info,
+            uint usage, out IntPtr pixels, IntPtr section, uint offset);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("user32.dll",SetLastError=true)] static extern bool UpdateLayeredWindow(IntPtr window,
+            IntPtr targetDC,ref Point position,ref Size size,IntPtr sourceDC,ref Point origin,
+            uint key,ref Blend blend,uint flags);
+
+        public void RefreshSurface()
+        {
+            if (!Visible || !IsHandleCreated || IsDisposed) return;
+            var size=ClientSize;
+            var info=new DibInfo {headerSize=(uint)Marshal.SizeOf(typeof(DibInfo)),width=size.Width,
+                height=-size.Height,planes=1,bits=32};
+            IntPtr dc=CreateCompatibleDC(IntPtr.Zero), pixels;
+            if (dc==IntPtr.Zero) return;
+            IntPtr dib=CreateDIBSection(dc,ref info,0,out pixels,IntPtr.Zero,0);
+            try
+            {
+                if (dib==IntPtr.Zero) return;
+                using (var buffer=new Bitmap(size.Width,size.Height,size.Width*4,
+                    System.Drawing.Imaging.PixelFormat.Format32bppPArgb,pixels))
+                using (var graphics=Graphics.FromImage(buffer)) Render(graphics);
+                IntPtr old=SelectObject(dc,dib);
+                try
+                {
+                    var position=Location;
+                    var origin=Point.Empty;
+                    var blend=new Blend {opacity=255,alphaFormat=1};
+                    UpdateLayeredWindow(Handle,IntPtr.Zero,ref position,ref size,dc,ref origin,0,ref blend,2);
+                }
+                finally { SelectObject(dc,old); }
+            }
+            finally
+            {
+                if (dib!=IntPtr.Zero) DeleteObject(dib);
+                DeleteDC(dc);
+            }
+        }
+
+        Color Foreground(Color color)
+        {
+            return Color.FromArgb(dashboard.layout.textOpacity*255/100,color);
         }
 
         public void Render(Graphics g)
@@ -1233,7 +1302,10 @@ class Pulse : Form
             int size=options.sizes[1];
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var pen = new Pen(edge)) g.DrawRectangle(pen,0,0,Width-1,Height-1);
+            int alpha=options.showBackground ? options.sizes[3]*255/100 : 0;
+            g.Clear(Color.FromArgb(alpha,background));
+            if (alpha>0)
+                using (var pen=new Pen(Color.FromArgb(alpha,edge))) g.DrawRectangle(pen,0,0,Width-1,Height-1);
             if (options.horizontal)
             {
                 DrawStrip(g,options);
@@ -1242,9 +1314,9 @@ class Pulse : Form
             if (options.header)
             {
                 int middle=8+options.HeaderHeight/2;
-                Wave(g,12,middle-8,17,ink);
-                Write(g,"Pulse",36,middle,54,14,ink,strong);
-                Write(g,dashboard.paused ? "Paused" : dashboard.ShortcutName,85,middle,Width-97,12,secondary,mono,right);
+                Wave(g,12,middle-8,17,Foreground(ink));
+                Write(g,"Pulse",36,middle,54,14,Foreground(ink),strong);
+                Write(g,dashboard.paused ? "Paused" : dashboard.ShortcutName,85,middle,Width-97,12,Foreground(secondary),mono,right);
             }
             var s=dashboard.history.LastOrDefault();
             if (s==null) return;
@@ -1253,8 +1325,8 @@ class Pulse : Form
             foreach (int i in options.order)
             {
                 if (!dashboard.shown[i]) continue;
-                Write(g,fields[i],12,y,split-14,size,secondary,sans);
-                Write(g,Value(s,i),split,y,Width-split-12,size,ink,mono,right);
+                Write(g,fields[i],12,y,split-14,size,Foreground(secondary),sans);
+                Write(g,Value(s,i),split,y,Width-split-12,size,Foreground(ink),mono,right);
                 y+=options.RowHeight;
             }
         }
@@ -1308,7 +1380,7 @@ class Pulse : Form
         localOnly = !registered;
         hotkeyId = registered ? nextId : 0;
         shortcut = keys;
-        overlay.Invalidate();
+        overlay.RefreshSurface();
         if (!save) return;
         try
         {
@@ -1635,6 +1707,7 @@ class Pulse : Form
             if (action>=40)
             {
                 if (action==64) layout.header=!layout.header;
+                else if (action==69) layout.showBackground=!layout.showBackground;
                 else if (action==65) layout=new LayoutOptions();
                 else if (action==66 || action==67) layout.horizontal=action==67;
                 else if (action>=70 && action<74) layout.corner=action-70;
