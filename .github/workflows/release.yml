@@ -2,7 +2,7 @@ name: Release Pulse
 on:
   push:
     branches: [main]
-    paths: ['Pulse.cs', '.github/workflows/release.yml']
+    paths: ['Pulse.cs', 'Pulse.ico', '.github/workflows/release.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -40,7 +40,7 @@ jobs:
           if ((Get-FileHash PresentMon-LICENSE.txt).Hash -ne '4C949341B1893C8C6AD82F7FB4EEDF622CD1FD9C22A9AF8F19B2DAC19D1947B6') { throw 'License checksum mismatch' }
           $version = "1.0.$env:GITHUB_RUN_NUMBER"
           (Get-Content Pulse.cs -Raw).Replace('AssemblyVersion("1.0.0.0")', "AssemblyVersion(`"$version.0`")") | Set-Content Pulse.cs -Encoding utf8
-          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /optimize+ /r:System.Web.Extensions.dll /resource:Geist-Regular.ttf /resource:Geist-SemiBold.ttf /resource:GeistMono-Regular.ttf /resource:OFL.txt /resource:PresentMon.exe /resource:PresentMon-LICENSE.txt /out:Pulse.exe Pulse.cs
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /optimize+ /r:System.Web.Extensions.dll /resource:Geist-Regular.ttf /resource:Geist-SemiBold.ttf /resource:GeistMono-Regular.ttf /resource:OFL.txt /resource:PresentMon.exe /resource:PresentMon-LICENSE.txt /win32icon:Pulse.ico /out:Pulse.exe Pulse.cs
           if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
           if ([Reflection.AssemblyName]::GetAssemblyName("$PWD\Pulse.exe").Version.ToString(3) -ne $version) { throw 'Version mismatch' }
           gh release create "v$version" Pulse.exe --target $env:GITHUB_SHA --title "Pulse $version" --generate-notes

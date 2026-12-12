@@ -14,6 +14,9 @@ using System.Reflection;
 using System.IO.Pipes;
 using System.Globalization;
 
+[assembly: AssemblyTitle("Pulse")]
+[assembly: AssemblyProduct("Pulse")]
+[assembly: AssemblyDescription("Pulse")]
 [assembly: AssemblyVersion("1.0.0.0")]
 
 class Pulse : Form
@@ -1636,29 +1639,12 @@ class Pulse : Form
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
-    [DllImport("user32.dll")]
-    static extern bool DestroyIcon(IntPtr icon);
-
-    Icon PulseIcon()
-    {
-        using (var bitmap = new Bitmap(64,64))
-        using (var graphics = Graphics.FromImage(bitmap))
-        {
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            graphics.Clear(background);
-            Wave(graphics,6,6,52,ink);
-            IntPtr handle = bitmap.GetHicon();
-            try { return (Icon)Icon.FromHandle(handle).Clone(); }
-            finally { DestroyIcon(handle); }
-        }
-    }
-
     public Pulse()
     {
         LoadDisplay();
         Controls.Add(address);
         overlay = new Overlay(this);
-        Icon = PulseIcon();
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         FormClosed += (sender,e) => { timer.Stop(); updateTimer.Stop(); if (connection!=null) connection.Dispose(); overlay.Dispose(); InstallOnExit(); };
         Deactivate += (sender,e) => { recording = false; Invalidate(); };
         Text = "Pulse";
