@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
@@ -249,8 +250,8 @@ class Pulse : Form
     }
 
     static readonly string[] fields = {"FPS","Frame time","1% low","Ping","Jitter","Packet loss",
-        "CPU","GPU","GPU temp","VRAM","RAM","RAM used","Download","Upload"};
-    readonly bool[] shown = {true,false,false,true,false,false,true,true,true,false,true,false,true,true};
+        "CPU","GPU","GPU temp","VRAM","RAM","RAM used","Download","Upload","CPU temp"};
+    readonly bool[] shown = {true,false,false,true,false,false,true,true,true,false,true,false,true,true,true};
     string pingTarget = "1.1.1.1";
     readonly Queue<int> replies = new Queue<int>();
     bool editing, frameHistory;
@@ -267,10 +268,11 @@ class Pulse : Form
             var lines = File.ReadAllLines(preferences);
             IPAddress ip;
             if (lines.Length < 2 || !IPAddress.TryParse(lines[0],out ip) ||
-                lines[1].Length != shown.Length || !lines[1].Contains('1')) return;
-            if (lines.Length >= 3) layout = LayoutOptions.Parse(lines[2]);
+                (lines[1].Length != shown.Length && lines[1].Length != shown.Length-1) || !lines[1].Contains('1')) return;
+            if (lines.Length >= 3) layout = LayoutOptions.Parse(lines[2],lines[1].Length);
             pingTarget = ip.ToString();
-            for (int i=0;i<shown.Length;i++) shown[i] = lines[1][i]=='1';
+            for (int i=0;i<lines[1].Length;i++) shown[i] = lines[1][i]=='1';
+            if (lines[1].Length<shown.Length) shown[14]=shown[8];
         }
         catch (IOException) {}
         catch (UnauthorizedAccessException) {}
@@ -359,7 +361,8 @@ class Pulse : Form
             case 10: return Usage(s.ram);
             case 11: return s.total > 0 ? s.used.ToString("0.0")+" GiB" : "—";
             case 12: return Rate(s.down);
-            default: return Rate(s.up);
+            case 13: return Rate(s.up);
+            default: return s.cpuTemperature;
         }
     }
 
@@ -370,7 +373,7 @@ class Pulse : Form
 
     class LayoutOptions
     {
-        public int[] order = Enumerable.Range(0,fields.Length).ToArray();
+        public int[] order = {0,1,2,3,4,5,6,14,7,8,9,10,11,12,13};
         public int[] sizes = {268,13,22,98};
         public bool header = true;
         public bool showBackground = true;
@@ -401,20 +404,21 @@ class Pulse : Form
             return string.Join(",",order.Concat(sizes).Concat(new[]{header ? 1 : 0,corner,horizontal ? 1 : 0,stripWidth,showBackground ? 1 : 0,textOpacity}));
         }
 
-        public static LayoutOptions Parse(string line)
+        public static LayoutOptions Parse(string line,int n)
         {
             var result = new LayoutOptions();
             string[] parts = line.Split(',');
-            int n=fields.Length;
             if (parts.Length != n+6 && parts.Length != n+8 && parts.Length != n+10) return result;
             var numbers = new int[parts.Length];
             for (int i=0;i<parts.Length;i++)
                 if (!int.TryParse(parts[i],out numbers[i])) return result;
-            if (!numbers.Take(n).OrderBy(v=>v).SequenceEqual(result.order)) return result;
+            if (!numbers.Take(n).OrderBy(v=>v).SequenceEqual(Enumerable.Range(0,n))) return result;
             for (int i=0;i<4;i++)
                 if (numbers[n+i]<minimum[i] || numbers[n+i]>maximum[i]) return result;
             if (numbers[n+5]<0 || numbers[n+5]>=corners.Length) return result;
-            Array.Copy(numbers,result.order,n);
+            var order=numbers.Take(n).ToList();
+            if (n<fields.Length) order.Insert(order.IndexOf(6)+1,14);
+            result.order=order.ToArray();
             Array.Copy(numbers,n,result.sizes,0,4);
             result.header = numbers[n+4]!=0;
             result.corner = numbers[n+5];
@@ -435,7 +439,7 @@ class Pulse : Form
 
     LayoutOptions layout = new LayoutOptions(), previousLayout;
     int dragRow = -1, slider = -1;
-    const int listTop = 157, rowStep = 38, railStart = 609, railWidth = 327;
+    const int listTop = 157, rowStep = 36, railStart = 609, railWidth = 327;
 
     void MoveRow(int from, int to)
     {
@@ -597,7 +601,7 @@ class Pulse : Form
         public FrameStats frames = new FrameStats();
         public double latency = -1, jitter = -1, loss = -1;
         public string pingState = "—";
-        public string graphics = "Waiting for NVIDIA", temperature = "—", vram = "—";
+        public string graphics = "Waiting for NVIDIA", temperature = "—", cpuTemperature = "—", vram = "—";
         public List<Disk> disks = new List<Disk>();
     }
     class Disk
@@ -620,6 +624,40 @@ class Pulse : Form
     readonly string processor = ((string)Registry.GetValue(
         @"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
         "ProcessorNameString", "Processor")).Replace(" Processor", "").Trim();
+
+    static readonly string coreTempPath = new[]{
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+    }.Select(folder=>Path.Combine(folder,"Core Temp","Core Temp.exe")).FirstOrDefault(File.Exists);
+
+    static string ReadCpuTemperature()
+    {
+        // CoreTempSharedDataEx starts with load[256], TjMax[128], two counts and temp[256].
+        const int tjMax=256*4, counts=tjMax+128*4, temps=counts+8;
+        const int fahrenheit=temps+256*4+4*4+100;
+        try
+        {
+            using (var map=MemoryMappedFile.OpenExisting("CoreTempMappingObjectEx",MemoryMappedFileRights.Read))
+            using (var data=map.CreateViewAccessor(0,fahrenheit+2,MemoryMappedFileAccess.Read))
+            {
+                int cores=data.ReadInt32(counts), sockets=data.ReadInt32(counts+4);
+                if (cores<1 || cores>256 || sockets<1 || sockets>128 || cores*sockets>256) return "—";
+                bool useF=data.ReadByte(fahrenheit)!=0, delta=data.ReadByte(fahrenheit+1)!=0;
+                double hottest=double.NegativeInfinity;
+                for (int i=0;i<cores*sockets;i++)
+                {
+                    double value=data.ReadSingle(temps+i*4);
+                    if (useF) value=(value-(delta ? 0 : 32))*5/9;
+                    if (delta) value=data.ReadUInt32(tjMax+4*(i/cores))-value;
+                    if (value>0 && value<150) hottest=Math.Max(hottest,value);
+                }
+                return double.IsNegativeInfinity(hottest) ? "—" : hottest.ToString("0")+" °C";
+            }
+        }
+        catch (IOException) { return "—"; }
+        catch (UnauthorizedAccessException) { return "—"; }
+        catch (ArgumentException) { return "—"; }
+    }
 
     static void ReadGpu(Sample s)
     {
@@ -702,6 +740,7 @@ class Pulse : Form
             catch (IOException) {}
             catch (UnauthorizedAccessException) {}
         }
+        s.cpuTemperature=ReadCpuTemperature();
         ReadGpu(s);
         return s;
     }
@@ -1039,7 +1078,11 @@ class Pulse : Form
         span = Math.Min(seconds,Math.Max(8,Math.Ceiling((s.time-history[0].time)/4)*4));
         Box(24,84,1032,152,8,panel,true);
         Card(0,processor,Environment.ProcessorCount+" threads","Peak "+Usage(recent.Max(p=>p.cpu)));
-        Card(1,s.graphics,s.temperature,s.vram);
+        if (s.cpuTemperature=="—" && coreTempPath!=null)
+            Button(14,"Start Core Temp",209,175,136);
+        else
+            Label("CPU temp   "+s.cpuTemperature,44,187,300,secondary,mono,12);
+        Card(1,s.graphics,"GPU temp   "+s.temperature,s.vram);
         Card(2,"Physical memory",s.total > 0 ? s.used.ToString("0.0")+" GiB used" : "—",
             s.total > 0 ? (s.total-s.used).ToString("0.0")+" GiB free" : "—");
         HistoryPanel(s);
@@ -1116,7 +1159,7 @@ class Pulse : Form
         if (next == hover && nextX == cursorX) return;
         hover = next;
         cursorX = nextX;
-        if (hover>=40 && hover<54) { Cursor=Cursors.SizeNS; return; }
+        if (hover>=40 && hover<40+fields.Length) { Cursor=Cursors.SizeNS; return; }
         if ((hover>=60 && hover<64) || hover==68) { Cursor=Cursors.SizeWE; return; }
         Cursor = hover >= 0 ? Cursors.Hand : cursorX >= 0 ? Cursors.Cross : Cursors.Default;
         Invalidate();
@@ -1151,9 +1194,9 @@ class Pulse : Form
         }
 
         static readonly string[] stripLabels = {"FPS","Frame","1% low","Ping","Jitter","Loss",
-            "CPU","GPU","Temp","VRAM","RAM","Used","Down","Up"};
+            "CPU","GPU","GPU temp","VRAM","RAM","Used","Down","Up","CPU temp"};
         // Reserve stable value slots so updates never shuffle the other readings.
-        static readonly int[] valueCharacters = {4,9,4,7,8,5,4,4,6,16,4,9,12,12};
+        static readonly int[] valueCharacters = {4,9,4,7,8,5,4,4,6,16,4,9,12,12,6};
         readonly Rectangle[] cells = new Rectangle[fields.Length];
 
         Size ArrangeStrip(LayoutOptions options)
@@ -1680,6 +1723,12 @@ class Pulse : Form
                 editing = false;
                 address.Visible = false;
                 overlay.ResizeRows();
+                return;
+            }
+            if (action == 14)
+            {
+                try { Process.Start(new ProcessStartInfo(coreTempPath) { UseShellExecute=true }); }
+                catch (System.ComponentModel.Win32Exception) { notice="Core Temp did not start."; }
                 return;
             }
             if (action == 13) { frameHistory = !frameHistory; return; }
